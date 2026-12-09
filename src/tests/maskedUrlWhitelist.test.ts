@@ -9,7 +9,7 @@ import {setAppStateSilent} from '@stores/appState';
 import isWhitelistedUrl from '@lib/richTextProcessor/isWhitelistedUrl';
 
 // wrapRichText reaches the worker proxy through langPack; none of that is needed to build a link
-vi.mock('@lib/apiManagerProxy', () => ({default: new Proxy({}, {get: () => vi.fn()})}));
+vi.mock('@lib/apiManagerProxy', () => import('@/tests/mocks/stubModule'));
 
 const WHITELISTED_DOMAINS = ['telegram.org', 'fragment.com'];
 
@@ -82,6 +82,21 @@ describe('a hidden link', () => {
   test('to an autologin host that is not whitelisted still asks', () => {
     setAppStateSilent('appConfig', {whitelisted_domains: WHITELISTED_DOMAINS, autologin_domains: ['instantview.telegram.org']});
     expect(wrapHiddenLink('https://instantview.telegram.org/').getAttribute('onclick')).toBe('showMaskedAlert(this)');
+  });
+});
+
+// a link that reads as its own address but spells a host with look-alike letters is not what it reads
+describe('a link written as its own address', () => {
+  test.each([
+    'https://aррle.com/login', // latin and cyrillic letters in one label
+    'https://пօчта.рф'
+  ])('on the look-alike host %s asks, as a plain address does', (url) => {
+    expect(wrapHiddenLink(url, url).getAttribute('onclick')).toBe('showMaskedAlert(this)');
+  });
+
+  test('on an honest host opens without asking', () => {
+    const url = 'https://example.com/login';
+    expect(wrapHiddenLink(url, url).getAttribute('onclick')).toBeNull();
   });
 });
 

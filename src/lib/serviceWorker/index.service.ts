@@ -21,7 +21,6 @@ import {setEnvironment} from '@environment/utils';
 import cryptoMessagePort from '@lib/crypto/cryptoMessagePort';
 import EncryptionKeyStore from '@lib/passcode/keyStore';
 import DeferredIsUsingPasscode from '@lib/passcode/deferredIsUsingPasscode';
-import {onBackgroundsFetch} from '@lib/serviceWorker/backgrounds';
 import {watchMtprotoOnDev} from '@lib/serviceWorker/watchMtprotoOnDev';
 import {watchCacheStoragesLifetime} from './clearOldCache';
 
@@ -284,7 +283,7 @@ const onFetch = (event: FetchEvent): void => {
     import.meta.env.PROD &&
     !IS_SAFARI &&
     event.request.url.indexOf(location.origin + '/') === 0 &&
-    event.request.url.match(/\.(js|css|jpe?g|json|wasm|png|mp3|svg|tgs|ico|woff2?|ttf)(?:\?.*)?$/)
+    event.request.url.match(/\.(js|css|jpe?g|json|wasm|png|mp3|svg|tgs|ico|woff2?|ttf|mesh)(?:\?.*)?$/)
   ) {
     return event.respondWith(requestCache(event));
   }
@@ -346,11 +345,6 @@ const onFetch = (event: FetchEvent): void => {
 
       case 'hls_stream': {
         onHlsStreamFetch(event, params, search);
-        break;
-      }
-
-      case 'backgrounds': {
-        onBackgroundsFetch(event);
         break;
       }
 

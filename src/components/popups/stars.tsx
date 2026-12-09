@@ -1,16 +1,14 @@
 /* @refresh reload */
 
 import PopupElement, {createPopup} from '@components/popups/indexTsx';
-import maybe2x from '@helpers/maybe2x';
 import {InputInvoice, MessageMedia, PaymentsPaymentForm, Photo, Document, StarsTopupOption, StarsTransaction, StarsTransactionPeer, MessageExtendedMedia, ChatInvite, StarsSubscription, StarsGiftOption, InputStorePaymentPurpose, WebDocument} from '@layer';
 import I18n, {i18n, LangPackKey} from '@lib/langPack';
 import Section from '@components/section';
-import {createMemo, createRoot, createSignal, For, JSX, Show} from 'solid-js';
+import {createMemo, createRoot, createSignal, For, JSX, Show, untrack} from 'solid-js';
 import paymentsWrapCurrencyAmount, {formatNanoton} from '@helpers/paymentsWrapCurrencyAmount';
-import {createPaymentPopup} from '@components/popups/payment';
+import {createPaymentPopup, PopupPaymentHandle} from '@components/popups/payment';
 import useStars, {prefetchStars} from '@stores/stars';
 import wrapPeerTitle from '@components/wrappers/peerTitle';
-import {renderImageFromUrlPromise} from '@helpers/dom/renderImageFromUrl';
 import {createLoadableList} from '@components/sidebarRight/tabs/statistics';
 import Row from '@components/rowTsx';
 import showSendGiftPicker from '@components/popups/sendGiftPicker';
@@ -26,7 +24,7 @@ import wrapPhoto from '@components/wrappers/photo';
 import isWebDocument from '@appManagers/utils/webDocs/isWebDocument';
 import {wrapChatInviteAvatar, wrapChatInviteTitle} from '@components/popups/joinChatInvite';
 import MediaHeader from '@components/mediaHeader';
-import tsNow from '@helpers/tsNow';
+import StarsHero, {createStarsParticles} from '@components/popups/starsHero';
 import {wrapCallDuration as wrapDuration} from '@components/wrappers/wrapDuration';
 import {getStarsSubscriptionPresentation} from '@appManagers/utils/payments/starsSubscription';
 import {useUser} from '@stores/peers';
@@ -35,6 +33,7 @@ import showPickUserPopup, {showContactPickerPopup} from '@components/popups/pick
 import anchorCallback from '@helpers/dom/anchorCallback';
 import rootScope from '@lib/rootScope';
 import {toastNew} from '@components/toast';
+import toastError from '@components/toastError';
 import {MoreButton} from '@components/sidebarRight/tabs/statistics';
 import {formatStarsAmountExact} from '@appManagers/utils/payments/formatStarsAmount';
 import {getStarsTransactionPresentation, starsTransactionProviders} from '@appManagers/utils/payments/starsTransaction';
@@ -53,6 +52,7 @@ import {onCleanup} from 'solid-js';
 import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {StarsStackedStars, StarsBalance, StarsAmount, StarsChange} from '@components/stars/starsAmount';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import {getServerTime} from '@stores/serverTime';
 
 export function getStarsTransactionTitle(transaction: StarsTransaction) {
   const presentation = getStarsTransactionPresentation(transaction);
@@ -426,13 +426,47 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
   const listenerSetter = new ListenerSetter();
   const [show, setShow] = createSignal(false);
   const purposePeerId = getStarsSpendPurposePeerId(options.spendPurposePeerId);
-  const handle = {hide: () => setShow(false)};
+  const dispose = () => {
+    listenerSetter.removeAll();
+    middlewareHelper.destroy();
+  };
+  // * hidden before it opened (what it was asked for is gone meanwhile): it is cancelled at once, and nothing of it is
+  // * shown once it has loaded - neither the popup nor the word that Stars cannot be bought (its middleware is gone)
+  let opened = false, closed = false;
+  // * a package's checkout goes with the window it was picked in: one not shown yet never shows
+  let checkout: PopupPaymentHandle;
+  const close = () => {
+    closed = true;
+    checkout?.cancelIfUnshown();
+  };
+  // * one that does not open: what it holds goes, and the caller hears it was cancelled - once
+  const cancel = () => {
+    if(!middleware()) {
+      return;
+    }
+
+    dispose();
+    options.onCancel?.();
+  };
+  // * the window goes, by its caller or from within (a button of its own): what was picked in it goes at once - the
+  // * popup's own close comes frames later, and what loads meanwhile opens nothing
+  const hide = () => {
+    close();
+    setShow(false);
+  };
+  const handle = {hide: () => {
+    if(!opened) {
+      cancel();
+    }
+
+    hide();
+  }};
 
   let options$: (StarsTopupOption | StarsGiftOption)[];
   let appConfig$: MTAppConfig;
   let purchaseBlocked: boolean;
   let toppedUp: boolean;
-  let content: JSX.Element;
+  let content: JSX.Element | (() => JSX.Element);
   let scrollableRef: ScrollableContextValue;
   // the transactions list asks for more as the popup scrolls
   let onScrolledBottom: () => void;
@@ -441,7 +475,7 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
   const deferredCloseCallbacks: (() => void)[] = [];
   const hideWithCallback = (callback: () => void) => {
     deferredCloseCallbacks.push(callback);
-    setShow(false);
+    hide();
   };
 
   const renderSubscription = async(subscription: StarsSubscription) => {
@@ -451,7 +485,7 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
     const {media} = await getStarsTransactionTitleAndMedia({transaction: undefined, subscription, middleware, size: 42});
     const user = peerId.isUser() && useUser(peerId.toUserId());
     const business = user && user._ === 'user' && !user.pFlags.bot;
-    const presentation = getStarsSubscriptionPresentation(subscription, tsNow(true), business);
+    const presentation = getStarsSubscriptionPresentation(subscription, getServerTime(), business);
 
     return createRoot((dispose) => {
       middleware.onDestroy(dispose);
@@ -470,7 +504,7 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
 
             popup.addEventListener('finish', (result) => {
               if(result === 'paid') {
-                setShow(false);
+                hide();
               }
             });
           }}
@@ -635,24 +669,33 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
                   };
                   try {
                     const paymentForm = await managers.appPaymentsManager.getPaymentForm(inputInvoice);
-                    const popup = await createPaymentPopup({
-                      inputInvoice,
-                      paymentForm
-                    });
+                    // * closed while the form was on its way: nothing is bought from a window no longer there
+                    if(!closed) {
+                      const popup = checkout = await createPaymentPopup({
+                        inputInvoice,
+                        paymentForm
+                      });
+                      if(closed) popup.cancelIfUnshown();
 
-                    popup.addEventListener('finish', (result) => {
-                      if(result === 'paid') {
-                        toppedUp = true;
+                      popup.addEventListener('finish', (result) => {
+                        // * one package's checkout at a time: another is picked once it has ended, and it is let go
+                        if(checkout === popup) checkout = undefined;
+                        busy = false;
+                        if(result === 'paid') {
+                          toppedUp = true;
 
-                        if(options.onTopup) {
-                          setShow(false);
-                          options.onTopup(+option.stars);
+                          if(options.onTopup) {
+                            hide();
+                            options.onTopup(+option.stars);
+                          }
                         }
-                      }
-                    });
+                      });
+                      return;
+                    }
                   } catch(err) {
                     console.error('stars error', err);
-                    toastNew({langPackKey: 'Error.AnError'});
+                    // * nothing is said over what came after a window no longer there
+                    if(!closed) toastNew({langPackKey: 'Error.AnError'});
                   }
 
                   busy = false;
@@ -725,7 +768,7 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
               class="btn-primary btn-transparent primary"
               text="TelegramStarsGift"
               onClick={async() => {
-                setShow(false);
+                hide();
                 const peerId = await showContactPickerPopup();
                 showStarsPopup({
                   giftPeerId: peerId,
@@ -759,7 +802,7 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
     return (
       <>
         <MediaHeader class="popup-stars-intro">
-          {image}
+          {options.ton || options.giftPeerId ? image : <StarsHero />}
           {avatar}
           <MediaHeader.Title>{title}</MediaHeader.Title>
           <MediaHeader.Subtitle>{subtitle}</MediaHeader.Subtitle>
@@ -772,11 +815,9 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
   }
 
   function openPopup() {
+    opened = true;
     createPopup(() => {
-      onCleanup(() => {
-        listenerSetter.removeAll();
-        middlewareHelper.destroy();
-      });
+      onCleanup(dispose);
 
       return (
         <PopupElement
@@ -786,6 +827,7 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
           closable
           show={show()}
           onClose={() => {
+            close();
             if(!toppedUp && options.onCancel) {
               options.onCancel();
             }
@@ -802,7 +844,7 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
             onScrolledBottom={() => onScrolledBottom?.()}
           >
             <PopupElement.Body>
-              {content}
+              {typeof content === 'function' ? content() : content}
             </PopupElement.Body>
           </PopupElement.Scrollable>
         </PopupElement>
@@ -848,11 +890,8 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
             return stickerDiv;
           });
         }
-        const img = document.createElement('img');
-        img.alt = '';
-        img.classList.add('popup-stars-image');
-        await renderImageFromUrlPromise(img, `assets/img/${maybe2x(options.giftPeerId ? 'stars_pay' : 'stars')}.png`);
-        return img;
+        // the gold star is 3D with its own particles; gifting shows the recipient instead
+        return options.giftPeerId ? createStarsParticles() : undefined;
       })(),
       options.peerId || options.paymentForm?.bot_id || options.giftPeerId ? wrapPeerTitle({peerId: options.peerId || options.giftPeerId || options.paymentForm.bot_id.toPeerId(false)}) : undefined,
       options.giftPeerId ? managers.appPaymentsManager.getStarsGiftOptions(options.giftPeerId.toUserId()) : managers.appPaymentsManager.getStarsTopupOptions(),
@@ -865,6 +904,7 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
       managers.apiManager.getAppConfig(),
       options.itemPrice && prefetchStars(middleware)
     ]);
+    if(!middleware()) return;
     options$ = topupOptions;
     appConfig$ = appConfig;
 
@@ -876,23 +916,28 @@ export default function showStarsPopup(options: PopupStarsOptions = {}) {
         descriptionLangKey: 'StarsNotAvailableText',
         button: {langKey: 'OK', isCancel: true}
       }).catch(() => {});
-      setShow(false);
-      options.onCancel?.();
+      cancel();
       return;
     }
 
     // * topping up for a spend on a bot or a channel can be forbidden, then there's nothing to offer
     if(!options.ton && purposePeerId && appConfig.stars_spend_topup_invoice_disabled) {
       toastNew({langPackKey: 'PaymentInvoiceDisabledStarsText'});
-      setShow(false);
-      options.onCancel?.();
+      cancel();
       return;
     }
 
-    content = renderContent(image, peerTitle, avatar);
+    // the 3D star starts inside the popup, which owns and ends it: not here
+    content = () => untrack(() => renderContent(image, peerTitle, avatar));
     openPopup();
   }
 
-  void construct();
+  // * what it shows did not load: it does not open, as if it was closed - and says so while it is still wanted (a payment
+  // * that asked for it ends with it): not once taken back, nor for an account the tab has left
+  construct().catch((err) => {
+    if(middleware()) toastError(err as ApiError, 'stars popup', managers);
+    else console.error('stars popup', err);
+    cancel();
+  });
   return handle;
 }

@@ -27,6 +27,7 @@ export const KEPT_FLAGS = [
   'noOffscreenCanvas',
   'noObjectUrlRevoke',
   'noPfs',
+  'noOpusDred',
   'http',
   'noMultipleTransports',
   'forceHideNonContactLinks'
@@ -35,8 +36,10 @@ export const KEPT_FLAGS = [
 export type KeptFlag = typeof KEPT_FLAGS[number];
 
 // * switched while the app runs, and read by the page alone: kept out of the workers' URLs, kept or from the page's
-// * own, where switching one would start a second SharedWorker for the same accounts
-const PAGE_ONLY_FLAGS: ReadonlySet<string> = new Set(['rtl', 'memoryWatch']);
+// * own, where switching one would start a second SharedWorker for the same accounts. 'spoiler2' is read by nothing
+// * now (the dust is everyone's spoiler), but a tab whose address still carries it must share the others' worker;
+// * 'noOpusDred' is read by the page's calls alone
+const PAGE_ONLY_FLAGS: ReadonlySet<string> = new Set(['rtl', 'memoryWatch', 'spoiler2', 'noOpusDred']);
 
 export function isPageOnlyFlag(flag: string) {
   return PAGE_ONLY_FLAGS.has(flag);
@@ -81,8 +84,10 @@ export function getLoadedWorkerFlags(): KeptFlag[] {
   return [...LOADED_KEPT_FLAGS].filter(isWorkerFlag);
 }
 
+// * the parameter itself, as the URL's own parser reads it: a name that ends with a flag's (`?latest=1`), or a value
+// * that holds one (`?q=debug=1`), is not it
 export function isFlagInURL(flag: string) {
-  return location.search.indexOf(flag + '=1') > 0;
+  return new URLSearchParams(location.search).getAll(flag).includes('1');
 }
 
 // * this page's URL without those of the flags it has, or nothing when it has none: a flag switched off leaves the URL
@@ -146,6 +151,9 @@ const Modes = {
   // expires or the server forgets it. On by default; ?noPfs=1 turns it off (the
   // worker sees it too — makeWorkerURL forwards query params).
   pfs: !isFlagOn('noPfs'),
+  // Opus DRED in calls (lib/calls/opusDred): what the server switches on. On by default; ?noOpusDred=1 turns it
+  // off here, sending and receiving, whatever the server says.
+  opusDred: !isFlagOn('noOpusDred'),
   // The keyboard and screen-reader layer: focus traps, roving tab stops, focus
   // rings, key routing, inert off-screen columns, pinch zoom. Off by default
   // until it settles; ?a11y=1 turns it on. ARIA names and roles stay either way,

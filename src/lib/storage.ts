@@ -59,6 +59,8 @@ export default class AppStorage<
   private keysToSet: Set<keyof Storage>;
   private saveThrottled: () => void;
   private saveDeferred: CancellablePromise<void>;
+  // * the last writes handed to the database: done once they are on the disk (`whenSaved`)
+  private saved: Promise<unknown>;
 
   private keysToDelete: Set<keyof Storage>;
   private deleteThrottled: () => void;
@@ -179,7 +181,7 @@ export default class AppStorage<
         } */
 
         const storage = await this.getStorage();
-        storage.save(keys, values);
+        this.saved = this.write(storage, keys, values);
         // console.log('setItem: have set', key/* , value */);
       } catch(e) {
         // this.useCS = false;
@@ -325,10 +327,29 @@ export default class AppStorage<
     // }
   }
 
+  // * what is set, onto the disk
+  protected write(storage: StorageLayer, keys: string[], values: any[]): Promise<unknown> {
+    return storage.save(keys, values);
+  }
+
+  /**
+   * Once what was set so far is written: `set` answers once it is handed to the database, and a thread that closes
+   * before the database has it on the disk loses it
+   */
+  public async whenSaved() {
+    if(this.keysToSet.size) await this.saveDeferred;
+    await this.saved;
+  }
+
+  // * whether `set` writes what it is given, or keeps it in the cache only (the storage is off, or saving is frozen)
+  protected willWrite(onlyLocal?: boolean) {
+    return this.useStorage && !onlyLocal && !this.savingFreezed;
+  }
+
   public set(obj: Partial<Storage>, onlyLocal = false) {
     // console.log('storageSetValue', obj, callback, arguments);
 
-    const canUseStorage = this.useStorage && !onlyLocal && !this.savingFreezed;
+    const canUseStorage = this.willWrite(onlyLocal);
 
     this.warnAboutSaving();
 
@@ -388,11 +409,16 @@ export default class AppStorage<
     return this.useStorage ? this.deleteDeferred : Promise.resolve();
   }
 
+  /** Forgets what this thread keeps of the storage in memory: what is read next comes from the disk */
+  public forgetCache() {
+    for(const key in this.cache) {
+      delete this.cache[key];
+    }
+  }
+
   public async clear(saveLocal = false) {
     if(!saveLocal) {
-      for(const i in this.cache) {
-        delete this.cache[i];
-      }
+      this.forgetCache();
     }
 
     // * both stores are wiped directly, without opening the storage: opening the encrypted one waits for
@@ -403,6 +429,32 @@ export default class AppStorage<
         this.isEncryptable && this.getEncryptedStorage().clear()
       ]);
     } catch{}
+  }
+
+  /**
+   * All that `clear` takes but what is under `kept`: what this storage holds, and from the disk - also what this thread
+   * never read, and once a read failed, after which it writes nothing more. The layer in use in the clear keeps `kept`
+   * throughout, in one transaction. Encrypted, it is saved whole, from what this thread keeps of it: cleared, `kept` too,
+   * and nothing written after (what a save on its way would write goes with it) - written back, it would go over what
+   * another thread put there meanwhile. On the disk when this resolves. The other layer whole: the one in the clear with
+   * the passcode on (what a move into the encrypted one left there, folded in at the next open: `encryptLeftovers`), the
+   * encrypted one without it
+   */
+  public async clearAllBut(kept: keyof Storage & string) {
+    const cached = this.cache[kept];
+    this.forgetCache();
+    if(cached !== undefined) this.cache[kept] = cached;
+
+    const storage = await this.getStorage();
+    if(storage instanceof EncryptedStorageLayer) {
+      delete this.cache[kept];
+      await storage.clear();
+    } else {
+      await (storage as IDBStorage<T>).clearAllBut(kept);
+    }
+
+    if(!this.isEncryptable) return;
+    await (storage instanceof EncryptedStorageLayer ? this.getPlainStorage() : this.getEncryptedStorage()).clear();
   }
 
   public async unfreezeAsync(callback: () => Promise<unknown>) {
@@ -483,13 +535,18 @@ export default class AppStorage<
       this.storage = encryptedStorage;
     } else {
       await encryptedStorage.ensureLoaded();
-      const entries = await encryptedStorage.getAllEntries();
+      // * a store that cannot be read even now (`getAllEntries` refuses to pass it for an empty one) is left alone
+      // * rather than wiped, and the store goes on in the clear all the same: what is written from now on is kept
+      const entries = await encryptedStorage.getAllEntries().catch((err) => {
+        this.log.error('toggle decrypted read error', err);
+        return undefined as IDBStorage.Entries;
+      });
 
-      if(entries.length) {
+      if(entries?.length) {
         await plainStorage.save(entries.map((entry) => entry[0] as string), entries.map((entry) => entry[1]));
       }
 
-      await encryptedStorage.clear();
+      if(entries) await encryptedStorage.clear();
 
       this.storage = plainStorage;
     }

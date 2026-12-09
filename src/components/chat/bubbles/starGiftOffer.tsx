@@ -7,15 +7,12 @@ import {MyStarGift} from '@appManagers/appGiftsManager';
 import I18n, {i18n} from '@lib/langPack';
 import buttonKeyDown from '@helpers/solid/buttonKeyDown';
 import Modes from '@config/modes';
-import tsNow from '@helpers/tsNow';
 import {wrapFormattedDuration} from '@components/wrappers/wrapDuration';
 import formatDuration, {DurationType} from '@helpers/formatDuration';
 import {createCurrentTime} from '@helpers/solid/createCurrentTime';
 
 import styles from '@components/chat/bubbles/starGiftOffer.module.scss';
-import {MyDocument} from '@appManagers/appDocsManager';
-import {StarGiftBackdrop} from '@components/stargifts/stargiftBackdrop';
-import {StickerTsx} from '@components/wrappers/sticker';
+import {StarGiftPreview} from '@components/stargifts/starGiftPreview';
 import Icon from '@components/icon';
 import ReplyMarkupLayout from '@components/chat/bubbleParts/replyMarkupLayout';
 import Chat from '@components/chat/chat';
@@ -25,6 +22,7 @@ import rootScope from '@lib/rootScope';
 import {transferStarGiftConfirmationPopup} from '@components/popups/transferStarGift';
 import showStarGiftInfoPopup from '../../popups/starGiftInfo';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import {getServerTime} from '@stores/serverTime';
 
 function wrapExpiresIn(duration: number) {
   const formatted = formatDuration(duration, 2);
@@ -42,7 +40,7 @@ export function StarGiftOfferBubble(props: {
   modifyBubble?: (callback: VoidFunction) => void
 }) {
   const now = createCurrentTime({
-    fn: () => tsNow(true),
+    fn: getServerTime,
     updateWrapper: props.modifyBubble
   });
   const expired = () => props.action.expires_at < now();
@@ -58,21 +56,12 @@ export function StarGiftOfferBubble(props: {
       }}
       onKeyDown={buttonKeyDown}
     >
-      <div class={/* @once */ styles.giftWrap}>
-        <StarGiftBackdrop
-          backdrop={props.gift.collectibleAttributes.backdrop}
-          patternEmoji={props.gift.collectibleAttributes.pattern.document as MyDocument}
-          small
-          canvasClass={/* @once */ styles.giftBackdropCanvas}
-        />
-        <StickerTsx
-          sticker={props.gift.collectibleAttributes.model.document as MyDocument}
-          width={48}
-          height={48}
-          autoStyle
-          extraOptions={{play: true}}
-        />
-      </div>
+      <StarGiftPreview
+        gift={props.gift}
+        class={/* @once */ styles.giftWrap}
+        canvasClass={/* @once */ styles.giftBackdropCanvas}
+        stickerSize={48}
+      />
 
       <div class={/* @once */ styles.title}>
         {props.title}
@@ -101,7 +90,7 @@ export function StarGiftOfferBubble(props: {
 }
 
 export function showStarGiftOfferButtons(act: MessageAction.messageActionStarGiftPurchaseOffer) {
-  return !act.pFlags.accepted && !act.pFlags.declined && act.expires_at > tsNow(true);
+  return !act.pFlags.accepted && !act.pFlags.declined && act.expires_at > getServerTime();
 }
 
 export function StarGiftOfferReplyMarkup(props: {

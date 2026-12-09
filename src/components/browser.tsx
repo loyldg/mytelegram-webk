@@ -3,6 +3,7 @@ import {batch, createContext, createEffect, createRoot, For, onCleanup, onMount,
 import styles from '@components/browser.module.scss';
 import {ButtonIconTsx} from '@components/buttonIconTsx';
 import getTextWidth from '@helpers/canvas/getTextWidth';
+import forgetSettledRequest from '@helpers/forgetSettledRequest';
 import {FontFull, FontFullBold} from '@config/font';
 import {createStore, reconcile, unwrap} from 'solid-js/store';
 import untrackActions from '@helpers/solid/untrackActions';
@@ -23,6 +24,7 @@ import WebApp, {WebAppLaunchOptions} from '@components/webApp';
 import deferredPromise from '@helpers/cancellablePromise';
 import documentFragmentToNodes from '@helpers/dom/documentFragmentToNodes';
 import wrapEmojiText from '@lib/richTextProcessor/wrapEmojiText';
+import wrapEmojiTextSpan from '@lib/richTextProcessor/wrapEmojiTextSpan';
 import I18n, {i18n} from '@lib/langPack';
 import {avatarNew} from '@components/avatarNew';
 import {getMiddleware} from '@helpers/middleware';
@@ -38,7 +40,11 @@ import SearchIndex from '@lib/searchIndex';
 import {useUser} from '@stores/peers';
 import {Game, Message, Page, User} from '@layer';
 import TelegramWebView from '@components/telegramWebView';
-import {getOverlayRoot} from '@helpers/appWindow';
+import {bindActiveWindowListener, getOverlayRoot} from '@helpers/appWindow';
+import {addFullScreenListener, cancelFullScreen, getFullScreenElement} from '@helpers/dom/fullScreen';
+import {fullScreenPopupHolder, isUnderModalPopup} from '@components/popups/indexTsx';
+import {refocusIfLost} from '@helpers/dom/focusTrap';
+import overlayCounter from '@helpers/overlayCounter';
 import getPeerActiveUsernames from '@appManagers/utils/peers/getPeerActiveUsernames';
 import {INTERNAL_LINK_TYPE} from '@lib/internalLink';
 import {InstantView} from '@components/instantView';
@@ -58,6 +64,7 @@ import windowSize from '@helpers/windowSize';
 import IS_TOUCH_SUPPORTED from '@environment/touchSupport';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
 import {getAccountSession, isSessionLeaving} from '@lib/accounts/getCurrentAccount';
+import {I18nTsx} from '@helpers/solid/i18n';
 
 type BrowserPageProps<T = {}> = T & {
   title: string, // plain text
@@ -240,7 +247,8 @@ function BrowserHeader(props: {
   });
 
   const collapsedTitle = createMemo(() => {
-    const wrapTitles = (pages: BrowserPageProps[]) => pages.map((page) => wrapEmojiText(page.title));
+    // * each title isolated in its own direction: one of another script does not reorder the words around it
+    const wrapTitles = (pages: BrowserPageProps[]) => pages.map((page) => wrapEmojiTextSpan(page.title));
     const pages = state.pages;
     if(pages.length === 1) {
       return i18n('MiniApps.Collapsed.One', wrapTitles([pages[0]]));
@@ -327,7 +335,7 @@ type BrowserContextState = {
 type BrowserContextActions = {
   add: (page: BrowserPageProps) => void,
   select: (page: BrowserPageProps | number) => void,
-  close: (page: BrowserPageProps) => void,
+  close: (page: BrowserPageProps, withoutConfirmation?: boolean) => Promise<void>,
   destroy: () => void,
   toggleCollapsed: (collapse?: boolean) => void,
   replace: (page: BrowserPageProps, originalPage: BrowserPageProps) => void,
@@ -391,13 +399,21 @@ function createBrowserStore(props: {
         });
       });
     },
-    close: async(page) => {
-      const index = state.pages.findIndex((_page) => _page.id === page.id);
-      if(index === -1) {
+    close: async(page, withoutConfirmation) => {
+      const findIndex = () => state.pages.findIndex((_page) => _page.id === page.id);
+      if(findIndex() === -1) {
         return;
       }
 
-      await page.isConfirmationNeededOnClose?.();
+      if(!withoutConfirmation) {
+        await page.isConfirmationNeededOnClose?.();
+      }
+
+      // * the user was asked meanwhile: the page may be gone (the app closed itself) or moved
+      const index = findIndex();
+      if(index === -1) {
+        return;
+      }
 
       if(state.pages.length === 1) {
         actions.destroy();
@@ -492,6 +508,37 @@ function Browser(props: {
     height: height + additionalHeight
   });
 
+  // * a frame the user cannot press - in a page not shown, in the minimized browser, under a popup - holds no keyboard
+  // * focus: the keys typed into the client would go to it. One that takes it by itself (a script can, with no press)
+  // * gives it back to the client's element that had it; one that is put away holding it lets it go
+  let lastFocused: HTMLElement;
+  const canPress = (frame: Element) => !state.collapsed && !!frame.getClientRects().length && !isUnderModalPopup(frame);
+  const takeFocusBack = (restore: boolean) => {
+    const frame = ref?.ownerDocument.activeElement as HTMLElement;
+    if(frame?.tagName !== 'IFRAME' || !ref?.contains(frame) || canPress(frame)) {
+      return;
+    }
+
+    frame.blur();
+    // * nor to an element a popup covers: a field under it would take the keys meant for the popup
+    if(restore && lastFocused?.isConnected && !isUnderModalPopup(lastFocused)) {
+      lastFocused.focus({preventScroll: true});
+    }
+  };
+  const unbindFocusIn = bindActiveWindowListener((win) => win.document, 'focusin', (e) => {
+    if((e.target as HTMLElement).tagName !== 'IFRAME') lastFocused = e.target as HTMLElement;
+  }, {capture: true});
+  // * the focus going into a frame takes it from the window; it is the frame's only after this task
+  const unbindBlur = bindActiveWindowListener((win) => win, 'blur', () => setTimeout(() => takeFocusBack(true), 0));
+  // * (Firefox can move it into a frame without blurring the window: the element that had it blurs all the same)
+  const unbindFocusOut = bindActiveWindowListener((win) => win.document, 'focusout', () => setTimeout(() => takeFocusBack(true), 0));
+  createEffect(on(() => [state.collapsed, state.page], () => setTimeout(() => takeFocusBack(false), 0), {defer: true}));
+  onCleanup(() => {
+    unbindFocusIn();
+    unbindBlur();
+    unbindFocusOut();
+  });
+
   onMount(() => {
     const listenerSetter = new ListenerSetter();
     const movablePanel = new MovablePanel({
@@ -574,11 +621,38 @@ function Browser(props: {
     });
   });
 
-  let ref: HTMLDivElement;
+  let ref: HTMLDivElement, bodyRef: HTMLDivElement;
+  // * minimized, its pages are clipped out of sight, and under a popup's overlay they are covered: nothing in them is to
+  // * be reached then - by Tab, nor by a frame's own script where a frame can take the focus without the window knowing
+  // * (Firefox). Unless the popup is in them: one over a Mini App in full screen is put into its page, and taken out of it
+  // * over them when the app leaves full screen. A frame of theirs in full screen holds no popup: it is left at once
+  const [overlaid, setOverlaid] = createSignal(overlayCounter.isOverlayActive);
+  overlayCounter.addEventListener('change', setOverlaid);
+  onCleanup(() => overlayCounter.removeEventListener('change', setOverlaid));
+  // * the popups leaving them under an overlay (a Mini App leaving full screen as its popup fades) put them out of reach
+  // * till it goes: what had the focus in them gets it back then, if nothing else has taken it
+  let popupsWereInside = false, focusedBeforePopupsLeft: HTMLElement;
+  createEffect(() => {
+    const popupsInside = bodyRef.contains(fullScreenPopupHolder());
+    const inert = state.collapsed || (overlaid() && !popupsInside);
+    if(inert && popupsWereInside && !bodyRef.inert) {
+      const focused = bodyRef.ownerDocument.activeElement as HTMLElement;
+      if(bodyRef.contains(focused)) focusedBeforePopupsLeft = focused;
+    }
+
+    popupsWereInside = popupsInside;
+    bodyRef.inert = inert;
+    if(!inert && focusedBeforePopupsLeft) {
+      const focused = focusedBeforePopupsLeft;
+      focusedBeforePopupsLeft = undefined;
+      if(bodyRef.contains(focused)) refocusIfLost(focused);
+    }
+  });
   const main = (
     <div ref={ref} class={classNames(styles.Browser, state.collapsed && styles.collapsed, 'movable-element')}>
       <BrowserHeader />
       <div
+        ref={bodyRef}
         class={styles.BrowserBody}
         style={{
           'width': movableState().width + 'px',
@@ -587,11 +661,25 @@ function Browser(props: {
         }}
       >
         <For each={state.pages}>{(page) => {
+          let pageRef: HTMLDivElement;
+          const hidden = () => state.page !== page;
+          // * a page that is not shown (another one is, or the browser is minimized) holds no full screen, neither once it
+          // * is put away nor when it asks for it then: the browser keeps a hidden element in full screen, and nothing of
+          // * the client takes a click
+          const leaveFullScreenIfHidden = () => {
+            if((hidden() || state.collapsed) && pageRef.contains(getFullScreenElement())) cancelFullScreen();
+          };
+          createEffect(leaveFullScreenIfHidden);
+          const listenerSetter = new ListenerSetter();
+          addFullScreenListener(document.body, leaveFullScreenIfHidden, listenerSetter);
+          onCleanup(() => listenerSetter.removeAll());
+
           return (
             <div
+              ref={pageRef}
               class={classNames(
                 styles.BrowserPage,
-                state.page !== page && 'hide'
+                hidden() && 'hide'
               )}
             >
               {typeof(page.content) === 'function' ? page.content() : page.content}
@@ -664,33 +752,82 @@ export function openInAppBrowser(page?: BrowserPageProps) {
   });
 }
 
+/** Whether the in-app browser is open and not minimized: it may stand over the chat. */
+export function isInAppBrowserShown() {
+  return !!lastContext && !lastContext[0].destroyed && !lastContext[0].collapsed;
+}
+
 /** Takes the in-app browser down with every page in it, the way its own close button does. */
 export function closeInAppBrowser() {
   lastContext?.[1].destroy();
 }
 
-export async function openWebAppInAppBrowser(options: WebAppLaunchOptions) {
-  if(lastContext && options.cacheKey) {
-    const page = lastContext[0].pages.find((page) => page.cacheKey === options.cacheKey);
-    if(page) {
-      lastContext[1].select(page);
-      lastContext[1].toggleCollapsed(false); // * opened again while minimized, it is shown, as a game is
-      return;
-    }
+// * the mini apps on their way (asked about, their link asked for, their page made), by cacheKey, in each account session
+const openingWebApps = new WeakMap<ReturnType<typeof getAccountSession>, Map<string, Promise<unknown>>>();
+
+/**
+ * Launches the mini app of `cacheKey` by `launch`. Opened again while that is on its way (a double click on Open) it is
+ * the same launch, and nothing more is done; its page open already comes forward - as tdesktop's AttachWebView::open
+ * activates the instance it has of the bot and source, made before its link is asked for. `launch` is handed what lets
+ * the next Open launch it anew before `launch` is done: it was closed on its way
+ */
+export function launchWebAppOnce<T>(cacheKey: string, launch: (release: () => void) => Promise<T>): Promise<T | void> {
+  const session = getAccountSession();
+  let opening = openingWebApps.get(session);
+  if(!opening) openingWebApps.set(session, opening = new Map());
+  if(opening.has(cacheKey) || showOpenPage(cacheKey)) {
+    return Promise.resolve();
   }
 
+  // * the launch the key is held for, which lets it go if it is closed on its way
+  const held: {launch?: Promise<T>} = {};
+  held.launch = launch(() => {
+    if(opening.get(cacheKey) === held.launch) opening.delete(cacheKey);
+  });
+  opening.set(cacheKey, forgetSettledRequest(opening, cacheKey, held.launch));
+  return held.launch;
+}
+
+/**
+ * The page the browser has open for this cacheKey comes forward, shown even when the browser is minimized: false when
+ * there is none
+ */
+function showOpenPage(cacheKey: string) {
+  // * none in a browser on its way out (its close still fading): the app opens anew
+  const state = lastContext?.[0];
+  const page = state && !state.destroyed && state.pages.find((page) => page.cacheKey === cacheKey);
+  if(!page) {
+    return false;
+  }
+
+  lastContext[1].select(page);
+  lastContext[1].toggleCollapsed(false);
+  return true;
+}
+
+// * its page open already comes forward in launchWebAppOnce, which every launch of a page goes through
+export async function openWebAppInAppBrowser(options: WebAppLaunchOptions) {
   // * the account session the mini app is opened in: it is not mounted once the tab is on another account
   const session = getAccountSession();
   const deferred = deferredPromise<void>();
   const [needBackButton, setNeedBackButton] = createSignal(false);
-  const [destroy, setDestroy] = createSignal(false);
+  // * who closes it: the app's own close asks nothing, and goes ahead even while the user is asked about theirs
+  const [destroy, setDestroy] = createSignal<false | 'user' | 'app'>(false);
+  let page: BrowserPageProps;
+  // * its page is the one shown, in a browser not minimized
+  const isPageShown = () => !!page && isInAppBrowserShown() && lastContext[0].page?.id === page.id;
   const webApp = new WebApp({
     ...options,
     header: document.createElement('div'),
     title: document.createElement('div'),
     body: document.createElement('div'),
-    forceHide: () => setDestroy(true),
-    onBackStatus: setNeedBackButton
+    forceHide: (byApp) => {
+      options.onClosing?.();
+      setDestroy((closing) => byApp ? 'app' : closing || 'user');
+    },
+    onBackStatus: setNeedBackButton,
+    isInForeground: () => isPageShown() && !isUnderModalPopup(webApp.body),
+    collapse: () => lastContext?.[1].toggleCollapsed(true)
   });
 
   const title = await webApp.getTitle(true);
@@ -700,7 +837,7 @@ export async function openWebAppInAppBrowser(options: WebAppLaunchOptions) {
     return;
   }
 
-  webApp.init(() => deferred);
+  webApp.init(() => deferred, title);
 
   const middlewareHelper = getMiddleware();
   const avatar = avatarNew({
@@ -717,7 +854,7 @@ export async function openWebAppInAppBrowser(options: WebAppLaunchOptions) {
   }
 
   return createRoot((dispose) => {
-    const initialState: BrowserPageProps = {
+    const initialState: BrowserPageProps = page = {
       title,
       icon: avatar.node,
       menuButtons: webApp.getMenuButtons(),
@@ -737,8 +874,13 @@ export async function openWebAppInAppBrowser(options: WebAppLaunchOptions) {
     });
 
     createEffect(() => {
-      if(destroy()) {
-        lastContext[1].close(initialState);
+      const closing = destroy();
+      if(closing) {
+        // * a close the user declined (the app asked to confirm it) leaves the app open, and able to close itself
+        // * again: left set, the signal would never change, and this would never run again
+        lastContext[1].close(initialState, closing === 'app').catch(() => {
+          setDestroy((closing) => closing === 'user' ? false : closing);
+        });
       }
     });
 
@@ -751,8 +893,8 @@ export async function openWebAppInAppBrowser(options: WebAppLaunchOptions) {
       openInAppBrowser(initialState);
     }
 
-    createEffect(on(() => lastContext[0].collapsed, (collapsed) => {
-      webApp.notifyVisible(!collapsed);
+    createEffect(on(isPageShown, (shown) => {
+      webApp.notifyVisible(shown);
     }))
   });
 }
@@ -780,18 +922,19 @@ export async function openGameInAppBrowser(options: {
   // * the account session the game is opened in: it is not mounted once the tab is on another account
   const session = getAccountSession();
 
-  if(lastContext) {
-    const existing = lastContext[0].pages.find((page) => page.cacheKey === cacheKey);
-    if(existing) {
-      lastContext[1].select(existing);
-      lastContext[1].toggleCollapsed(false);
-      return;
-    }
+  if(showOpenPage(cacheKey)) {
+    return;
   }
 
-  const shareMessage = async() => {
-    const mids = await rootScope.managers.appMessagesManager.getMidsByMessage(message);
-    hotReloadGuard.showForwardPopup({[message.peerId]: mids});
+  const shareMessage = async(withMyScore?: boolean) => {
+    // * the game's account shares it: a switch while the message is looked up shares nothing
+    const managers = bindManagersToSession(rootScope.managers);
+    const mids = await managers.appMessagesManager.getMidsByMessage(message);
+    if(isSessionLeaving(session)) {
+      return;
+    }
+
+    hotReloadGuard.showForwardPopup({[message.peerId]: mids}, undefined, undefined, undefined, undefined, undefined, withMyScore);
   };
 
   const body = document.createElement('div');
@@ -811,8 +954,8 @@ export async function openGameInAppBrowser(options: {
   iframe.style.opacity = '0';
   body.append(iframe);
 
-  telegramWebView.addEventListener('share_game', shareMessage);
-  telegramWebView.addEventListener('share_score', shareMessage);
+  telegramWebView.addEventListener('share_game', () => shareMessage());
+  telegramWebView.addEventListener('share_score', () => shareMessage(true));
 
   const botId = message.viaBotId || message.fromId;
   const middlewareHelper = getMiddleware();
@@ -835,7 +978,7 @@ export async function openGameInAppBrowser(options: {
       menuButtons: [{
         icon: 'forward',
         text: 'ShareFile',
-        onClick: shareMessage,
+        onClick: () => shareMessage(),
         verify: () => true
       }],
       dispose,
@@ -950,8 +1093,8 @@ export async function openCatalogueInAppBrowser() {
               <Section
                 name="MiniApps.Apps"
                 nameRight={isMoreThanEnough() && (
-                  <span onClick={() => setFolded((folded) => !folded)}>
-                    {i18n(folded() ? 'MiniApps.AppsMore' : 'MiniApps.AppsLess')}
+                  <span data-text-link onClick={() => setFolded((folded) => !folded)}>
+                    <I18nTsx key={folded() ? 'MiniApps.AppsMore' : 'MiniApps.AppsLess'} />
                   </span>
                 )}
                 noShadow

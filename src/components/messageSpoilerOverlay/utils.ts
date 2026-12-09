@@ -36,7 +36,10 @@ export function getActualRectForCustomRect(parentRect: DOMRect, rect: CustomDOMR
   };
 }
 
-export function computeMaxDistToMargin(e: MouseEvent, parentRect: DOMRect, rects: CustomDOMRect []) {
+// * where a press is: a mouse event's place, or one made up for a press that has none (a click from the keyboard)
+export type PressPoint = Pick<MouseEvent, 'clientX' | 'clientY'>;
+
+export function computeMaxDistToMargin(e: PressPoint, parentRect: DOMRect, rects: CustomDOMRect []) {
   const actualRects = rects.map((rect) => getActualRectForCustomRect(parentRect, rect));
 
   return Math.max(...actualRects.map((rect) => Math.max(
@@ -47,8 +50,25 @@ export function computeMaxDistToMargin(e: MouseEvent, parentRect: DOMRect, rects
   )));;
 }
 
-export function getTimeForDist(dist: number) {
-  return Math.max(600, Math.sqrt((dist / 160)) * 350);
+/**
+ * How far the farthest corner of a `width` × `height` box is from the point `x`, `y` in it: the radius a reveal
+ * growing from that point needs to cover the whole box
+ */
+export function farthestCornerDistance(x: number, y: number, width: number, height: number) {
+  return Math.max(
+    Math.hypot(x, y),
+    Math.hypot(width - x, y),
+    Math.hypot(x, height - y),
+    Math.hypot(width - x, height - y)
+  );
+}
+
+// * the worker's dust (`dust`) gathers into the letters on the way, which takes longer than the classic reveal of the
+// * legacy path
+const DUST_SLOWDOWN = 1.7;
+
+export function getTimeForDist(dist: number, dust: boolean) {
+  return Math.max(600, Math.sqrt((dist / 160)) * 350) * (dust ? DUST_SLOWDOWN : 1);
 }
 
 export function toDOMRectArray(list: DOMRectList) {
@@ -114,9 +134,8 @@ function blendColors(base: RGBA, overlay: RGBA): RGBA {
 }
 
 // * what the element and its ancestors paint, one over another, up to `until` (not included)
-function blendBackgrounds(element: HTMLElement, until?: Element) {
+function blendBackgrounds(element: HTMLElement, until?: Element, maxDepth = 10) {
   let color: RGBA = {r: 0, g: 0, b: 0, a: 0};
-  let maxDepth = 10;
 
   while(element && element !== until && color.a < 1 && maxDepth--) {
     const bgColor = window.getComputedStyle(element).backgroundColor;
@@ -132,8 +151,9 @@ function blendBackgrounds(element: HTMLElement, until?: Element) {
 
 const toRgb = (color: RGBA) => `rgb(${color.r}, ${color.g}, ${color.b})`;
 
-export function computeFinalBackgroundColor(element: HTMLElement) {
-  const color = blendBackgrounds(element);
+// * `maxDepth`: how many boxes up to look; what is not opaque by then has no colour of its own (undefined)
+export function computeFinalBackgroundColor(element: HTMLElement, maxDepth?: number) {
+  const color = blendBackgrounds(element, undefined, maxDepth);
   return color.a === 1 ? toRgb(color) : undefined;
 }
 

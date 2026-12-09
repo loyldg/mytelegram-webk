@@ -21,9 +21,8 @@ import {StarGiftBackdrop} from '@components/stargifts/stargiftBackdrop';
 import MediaHeader from '@components/mediaHeader';
 import {ButtonMenuToggleTsx} from '@components/buttonMenuToggleTsx';
 import {copyTextToClipboard} from '@helpers/clipboard';
-import {showSharingPicker2Popup} from '@components/popups/pickUser';
+import {showPickUser2Popup, showSharingPicker2Popup} from '@components/popups/pickUser';
 import {I18nTsx} from '@helpers/solid/i18n';
-import tsNow from '@helpers/tsNow';
 import {useAppState} from '@stores/appState';
 import transferStarGift from '@components/popups/transferStarGift';
 import paymentsWrapCurrencyAmount from '@helpers/paymentsWrapCurrencyAmount';
@@ -39,6 +38,7 @@ import {updateStarGift} from '@appManagers/utils/gifts/updateStarGift';
 import wrapMessageEntities from '@lib/richTextProcessor/wrapMessageEntities';
 import showStarGiftValuePopup from '@components/popups/starGiftValue';
 import Icon from '@components/icon';
+import {animateSingle, cancelAnimationByKey} from '@helpers/animation';
 import {openStarGiftWear} from '@components/popups/starGiftWear';
 import {setQuizHint} from '@components/quizHint';
 import createStarGiftUpgradePopup from '@components/popups/starGiftUpgrade';
@@ -59,7 +59,10 @@ import {showCreateStarGiftOfferPopup} from '@components/popups/createStarGiftOff
 import {getCanManagePeerGifts} from '@components/stargifts/canManageGifts';
 import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import {getManagersSession, isSessionLeaving} from '@lib/accounts/getCurrentAccount';
 import {GiftAttributeValue} from '@components/stargifts/giftAttributeValue';
+import toastError from '@components/toastError';
+import {getServerTime} from '@stores/serverTime';
 
 const attributeValueKeyFrames = (element: Element, removed: boolean) => [
   {opacity: 0, transform: `translateY(${removed ? '-14px' : '14px'}) scaleY(0.5)`},
@@ -259,7 +262,6 @@ function UpgradeAnimation(props: {
     });
 
     // 3d-ish scrolling animation
-    let rafId: number;
     let finishing = false;
     const updateModels = () => {
       const containerRect = modelsContainer.parentElement!.getBoundingClientRect();
@@ -276,12 +278,10 @@ function UpgradeAnimation(props: {
           div.style.opacity = `${opacity}`;
         }
       }
-      if(animation.playState === 'running') {
-        rafId = requestAnimationFrame(updateModels);
-      }
+      return animation.playState === 'running';
     };
-    rafId = requestAnimationFrame(updateModels);
-    animation.addEventListener('finish', () => cancelAnimationFrame(rafId));
+    animateSingle(updateModels, modelsContainer);
+    animation.addEventListener('finish', () => cancelAnimationByKey(modelsContainer));
 
     setTimeout(() => {
       modelsContainer.classList.add('finishing');
@@ -795,7 +795,7 @@ export default function showStarGiftInfoPopup(options: {
       const canConvert = saved?.convert_stars &&
         isIncoming &&
         !isConverted &&
-        (tsNow(true) - (date.getTime() / 1000 | 0)) < useAppState()[0].appConfig.stargifts_convert_period_max;
+        (getServerTime() - (date.getTime() / 1000 | 0)) < useAppState()[0].appConfig.stargifts_convert_period_max;
       rows.push([
         'StarGiftValue',
         <>
@@ -898,12 +898,18 @@ export default function showStarGiftInfoPopup(options: {
                 icon="delete"
                 aria-label={I18n.format('Delete', true)}
                 onClick={async() => {
-                  const popup = await createPaymentPopup({
-                    inputInvoice: {
-                      _: 'inputInvoiceStarGiftDropOriginalDetails',
-                      stargift: input
-                    }
-                  });
+                  let popup: Awaited<ReturnType<typeof createPaymentPopup>>;
+                  try {
+                    popup = await createPaymentPopup({
+                      inputInvoice: {
+                        _: 'inputInvoiceStarGiftDropOriginalDetails',
+                        stargift: input
+                      }
+                    });
+                  } catch(err) {
+                    toastError(err as ApiError, 'drop original details form error');
+                    return;
+                  }
 
                   popup.addEventListener('finish', (result) => {
                     if(result === 'paid') {
@@ -932,6 +938,30 @@ export default function showStarGiftInfoPopup(options: {
       });
     }
 
+    // * as tdesktop does it: the chat is picked, the theme set there and the chat opened
+    const handleSetAsTheme = async() => {
+      let peerId: PeerId;
+      try {
+        peerId = await showPickUser2Popup({
+          peerType: ['dialogs', 'contacts'],
+          filterPeerTypeBy: ['isRegularUser', 'isBot'],
+          titleLangKey: 'SelectChat'
+        });
+      } catch(err) {
+        return;
+      }
+
+      context.managers.appThemesManager.setChatTheme(peerId, {
+        _: 'chatThemeUniqueGift',
+        gift,
+        theme_settings: []
+      }).catch(() => {
+        toastNew({langPackKey: 'Error.AnError'});
+      });
+      hotReloadGuard.appImManager.setInnerPeer({peerId});
+      context.hide();
+    };
+
     const handleSell = async(changePrice = false) => {
       if(!isEditableUniqueGift || !saved) return;
 
@@ -952,7 +982,7 @@ export default function showStarGiftInfoPopup(options: {
         return
       }
 
-      const now = tsNow(true);
+      const now = getServerTime();
       if(saved.can_resell_at !== undefined && saved.can_resell_at > now) {
         toastNew({
           langPackKey: 'StarGiftResaleCooldown',
@@ -1083,6 +1113,14 @@ export default function showStarGiftInfoPopup(options: {
                     gift: myGift,
                     onFinish: (res) => res === 'created' && context.hide()
                   })
+                },
+                {
+                  icon: 'image',
+                  text: 'GiftThemesSetIn',
+                  // * a gift of this account's, owned or hosted, as Android offers it
+                  verify: () => !!gift.pFlags.theme_available &&
+                    [gift.owner_id, gift.host_id].some((peer) => peer && getPeerId(peer) === rootScope.myId),
+                  onClick: handleSetAsTheme
                 },
                 {
                   icon: 'forward',
@@ -1255,12 +1293,16 @@ export default function showStarGiftInfoPopup(options: {
 
   (async() => {
     const managers = bindManagersToSession(rootScope.managers);
+    // the account the popup was asked in, before anything is waited for
+    const session = getManagersSession(managers);
     const raw = myGift.raw;
     const [value, canManageGifts] = await Promise.all([
-      raw._ === 'starGiftUnique' ? rootScope.managers.appGiftsManager.getGiftValue(raw.slug) : Promise.resolve(null),
+      // the estimate is only an addition: without it the popup opens as it does for a gift with none
+      raw._ === 'starGiftUnique' ? rootScope.managers.appGiftsManager.getGiftValue(raw.slug).catch((): null => null) : Promise.resolve(null),
       myGift.ownerId !== undefined ? getCanManagePeerGifts(myGift.ownerId) : Promise.resolve(false)
     ]);
-    if(cancelled) {
+    // * a value the switch of the account refused is not a failed estimate: the popup is not for this account
+    if(cancelled || isSessionLeaving(session)) {
       return;
     }
 

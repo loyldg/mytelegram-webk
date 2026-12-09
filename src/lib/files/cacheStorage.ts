@@ -11,6 +11,7 @@ import DeferredIsUsingPasscode from '@lib/passcode/deferredIsUsingPasscode';
 import MemoryWriter from '@lib/files/memoryWriter';
 import FileStorage from '@lib/files/fileStorage';
 import pause from '@helpers/schedulers/pause';
+import noop from '@helpers/noop';
 import {HTTPHeaderNames} from '@lib/constants';
 
 
@@ -29,8 +30,13 @@ const cacheStorageDbConfig = {
   cachedAssets: {
     encryptable: false
   },
+  // * the wallpapers of the app's themes only: the lock screen draws one before there is a key
   cachedBackgrounds: {
     encryptable: false
+  },
+  // * the wallpapers of chats, which are the chat's as much as its media is
+  cachedChatBackgrounds: {
+    encryptable: true
   },
   cachedFiles: {
     encryptable: true
@@ -58,6 +64,30 @@ type MinimalBlockingIterateResponsesCallbackArgs = {
 };
 
 export type CacheStorageDbName = keyof typeof cacheStorageDbConfig;
+
+// * An entry's name becomes the path of a request, and a URL reads meaning into a path: a dot segment
+// * (`..`, `%2e%2e`) climbs out of it, `\` splits it like `/`, a leading `//` makes it another site,
+// * `#` cuts it off, tabs and newlines are dropped, a lone surrogate turns into U+FFFD. A name holding
+// * text from outside (a web file's URL, set by a bot) would then read or overwrite another file's
+// * entry - of any account, the cache is the browser's. So every character a URL reads something into
+// * is escaped, `%` with them, and each name gets a path of its own: a segment never starts with a dot
+// * (`%u002E` there, as a URL reads `%2E` as a dot too) and the name never with `/`.
+// * The names the app makes (ids, digits, underscores, `backgrounds/<slug>?blur`) stay as they were,
+// * and so do their entries.
+const ENTRY_NAME_ESCAPED = /^\/|(^|\/)\.|[^A-Za-z0-9\-_.~!$&'()*+,;=:@/?\u0080-\uD7FF\uE000-\u{10FFFF}]/gu;
+
+function getEntryRequestPath(entryName: string) {
+  return '/' + entryName.replace(ENTRY_NAME_ESCAPED, (char, segmentStart?: string) => {
+    if(segmentStart !== undefined) {
+      return segmentStart + '%u002E';
+    }
+
+    const code = char.charCodeAt(0);
+    return code < 0x80 ?
+      '%' + code.toString(16).toUpperCase().padStart(2, '0') :
+      '%u' + code.toString(16).toUpperCase(); // * a lone surrogate
+  });
+}
 
 export default class CacheStorageController implements FileStorage {
   private static STORAGES: CacheStorageController[] = [];
@@ -163,7 +193,7 @@ export default class CacheStorageController implements FileStorage {
   }
 
   public delete(entryName: string) {
-    return this.timeoutOperation((cache) => cache.delete('/' + entryName));
+    return this.timeoutOperation((cache) => cache.delete(getEntryRequestPath(entryName)));
   }
 
   /**
@@ -208,14 +238,14 @@ export default class CacheStorageController implements FileStorage {
   }
 
   public async has(entryName: string) {
-    const response = await this.timeoutOperation((cache) => cache.match('/' + entryName));
+    const response = await this.timeoutOperation((cache) => cache.match(getEntryRequestPath(entryName)));
     return !!response;
   }
 
   public async get(entryName: string) {
     await this.waitToEnable();
 
-    const response = await this.timeoutOperation((cache) => cache.match('/' + entryName));
+    const response = await this.timeoutOperation((cache) => cache.match(getEntryRequestPath(entryName)));
     if(!response) return undefined;
 
     if(this.config?.encryptable && await DeferredIsUsingPasscode.isUsingPasscode()) {
@@ -258,7 +288,7 @@ export default class CacheStorageController implements FileStorage {
       );
     }
 
-    return this.timeoutOperation((cache) => cache.put('/' + entryName, result), undefined, size);
+    return this.timeoutOperation((cache) => cache.put(getEntryRequestPath(entryName), result), undefined, size);
   }
 
   public getFile(fileName: string, method: 'blob' | 'json' | 'text' = 'blob'): Promise<any> {
@@ -405,19 +435,29 @@ export default class CacheStorageController implements FileStorage {
       const storage = new CacheStorageController(storageName);
 
       try {
+        // * opened as it was made, before the name goes: not waited for, a cache that cannot be opened is still deleted
+        const cachePromise = storage.openDatabase();
         await storage.deleteAll();
+        // * the name goes at once, but the browser keeps every file of the cache on disk for as long as anything uses
+        // * it - a Blob read from it (a picture on screen), another tab's handle - in the clear when it was, after the
+        // * passcode is turned on. An entry deleted from the handle goes at once unless it is in use itself. Not waited
+        // * for: a large cache takes long to list, if it can be listed at all
+        cachePromise.then((cache) => CacheStorageController.deleteEntries(cache), noop);
       } catch(e) {
         console.error(e);
       } finally {
         storage.forget();
       }
-
-      // Don't redo to this, as if the cache is too large, it will throw on `cache.keys()`
-      // await storage.timeoutOperation(async(cache) => {
-      //   const keys = await cache.keys();
-      //   await Promise.all(keys.map(request => cache.delete(request)));
-      // });
     }));
+  }
+
+  private static async deleteEntries(cache: Cache) {
+    try {
+      const requests = await cache.keys();
+      for(let i = 0; i < requests.length; i += 100) {
+        await Promise.all(requests.slice(i, i + 100).map((request) => cache.delete(request)));
+      }
+    } catch(err) {}
   }
 
   public static getOpenEncryptableStorages() {

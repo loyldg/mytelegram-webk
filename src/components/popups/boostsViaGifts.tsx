@@ -4,11 +4,11 @@ import I18n, {FormatterArguments, LangPackKey, _i18n, i18n, join} from '@lib/lan
 import CheckboxField from '@components/checkboxField';
 import Section from '@components/section';
 import RangeStepsSelector from '@components/rangeStepsSelector';
-import {Accessor, For, JSX, createEffect, createMemo, createSignal, onCleanup, onMount, untrack} from 'solid-js';
+import {Accessor, For, JSX, createEffect, createMemo, createSignal, onCleanup, untrack} from 'solid-js';
 import tsNow from '@helpers/tsNow';
 import showDatePickerPopup from '@components/popups/datePicker';
 import {formatFullSentTime, formatMonthsDuration} from '@helpers/date';
-import renderImageFromUrl from '@helpers/dom/renderImageFromUrl';
+import Star3D from '@components/star3D';
 import Icon from '@components/icon';
 import {AvatarNew} from '@components/avatarNew';
 import Button from '@components/button';
@@ -40,7 +40,8 @@ import paymentsWrapCurrencyAmount from '@helpers/paymentsWrapCurrencyAmount';
 import flatten from '@helpers/array/flatten';
 import isGiveawayUntilDateValid from '@helpers/giveaway/isGiveawayUntilDateValid';
 import showPickCountryPopup from '@components/popups/pickCountry';
-import createBoostsViaGiftsState from '@components/popups/boostsViaGiftsState';
+import createBoostsViaGiftsState, {findPrepaidPremiumOption, getStarsGiveawayPrize} from '@components/popups/boostsViaGiftsState';
+import pickKeys from '@helpers/object/pickKeys';
 
 export const BoostsBadge = (props: {boosts: number}) => {
   return (
@@ -117,8 +118,9 @@ export default async function showBoostsViaGiftsPopup(
     const [additionalPrize, setAdditionalPrize] = createSignal('');
     const [showPrizes, setShowPrizes] = createSignal(true);
     const isPrepaid = createMemo(() => !!prepaidGiveaway);
-    const count = createMemo(() => stars() ? starsWinner().users : subscriptionsCount());
-    const boosts = createMemo(() => stars() ? starsOption().yearly_boosts : count() * (appConfig.giveaway_boosts_per_premium ?? 1));
+    const starsPrize = createMemo(() => stars() ? getStarsGiveawayPrize(prepaidGiveaway, starsOption(), starsWinner()) : undefined);
+    const count = createMemo(() => starsPrize()?.users ?? subscriptionsCount());
+    const boosts = createMemo(() => starsPrize()?.boosts ?? count() * (appConfig.giveaway_boosts_per_premium ?? 1));
 
     let range: RangeStepsSelector<number>;
     if(!isPrepaid()) {
@@ -194,7 +196,6 @@ export default async function showBoostsViaGiftsPopup(
     };
 
     const createNextIcon = () => Icon('next', 'popup-boosts-specific-next');
-    let img: HTMLImageElement;
 
     let prepaidRowContainer: JSX.Element, giveawayTypeRows: JSX.Element;
     if(prepaidGiveaway) {
@@ -307,6 +308,11 @@ export default async function showBoostsViaGiftsPopup(
       });
 
       const options = [...periods.values()].sort((a, b) => b.months - a.months);
+      const prepaidOption = findPrepaidPremiumOption(prepaidGiveaway, options);
+      if(prepaidOption) {
+        lastOptionIndex = options.indexOf(prepaidOption);
+      }
+
       const durationForm = (
         <PremiumOptionsForm
           periodOptions={options}
@@ -338,7 +344,7 @@ export default async function showBoostsViaGiftsPopup(
         multiSelect: true,
         placeholder: 'SearchPlaceholder',
         titleLangKey: 'AddChannels',
-        initial: peerIds().filter((peerId) => peerId !== peerId),
+        initial: peerIds().filter((channelPeerId) => channelPeerId !== peerId),
         excludePeerIds: new Set([peerId]),
         onCloseAfterTimeout: () => toggle()
       });
@@ -477,24 +483,24 @@ export default async function showBoostsViaGiftsPopup(
           </Section>
         )}
         <Section name="BoostsViaGifts.Channels">
-          <For each={peerIds()}>{(peerId, idx) => {
+          <For each={peerIds()}>{(channelPeerId, idx) => {
             const peerTitle = new PeerTitle();
-            peerTitle.update({peerId});
+            peerTitle.update({peerId: channelPeerId});
             peerTitle.element.classList.add('text-bold');
             let subtitleElement: HTMLSpanElement;
             (
               <span ref={subtitleElement}>
                 {idx() === 0 && i18n('BoostsViaGifts.ChannelSubscription', [boosts()])}
-                {idx() !== 0 && getChatMembersString(peerId.toChatId(), undefined, undefined, true) as HTMLElement}
+                {idx() !== 0 && getChatMembersString(channelPeerId.toChatId(), undefined, undefined, true) as HTMLElement}
               </span>
             );
-            const contextMenu = peerId !== peerId ? {
+            const contextMenu = channelPeerId !== peerId ? {
               buttons: [{
                 icon: 'delete' as Icon,
                 danger: true,
                 text: 'Remove' as LangPackKey,
                 onClick: () => {
-                  setPeerIds((peerIds) => peerIds.filter((_peerId) => _peerId !== peerId));
+                  setPeerIds((peerIds) => peerIds.filter((_peerId) => _peerId !== channelPeerId));
                 }
               }]
             } : undefined;
@@ -502,7 +508,7 @@ export default async function showBoostsViaGiftsPopup(
               <RowTsx class="popup-boosts-channel" contextMenu={contextMenu}>
                 <RowTsx.Title>{peerTitle.element}</RowTsx.Title>
                 <RowTsx.Subtitle>{subtitleElement}</RowTsx.Subtitle>
-                <RowTsx.Media size="abitbigger">{AvatarNew({peerId, size: 42}).node}</RowTsx.Media>
+                <RowTsx.Media size="abitbigger">{AvatarNew({peerId: channelPeerId, size: 42}).node}</RowTsx.Media>
               </RowTsx>
             );
           }}</For>
@@ -560,7 +566,7 @@ export default async function showBoostsViaGiftsPopup(
           captionArgs={additionalPrizes() ? (stars () ? [
             i18n(
               additionalPrize() ? 'BoostsViaGifts.AdditionalStarsPrizesDetailedWith' : 'BoostsViaGifts.AdditionalStarsPrizesDetailed',
-              [starsOption().stars, count(), additionalPrize()].filter(Boolean)
+              [starsPrize().stars, count(), additionalPrize()].filter(Boolean)
             )
           ] : [
             i18n(
@@ -608,7 +614,8 @@ export default async function showBoostsViaGiftsPopup(
     const ret = (
       <>
         <MediaHeader marginTop marginBottom>
-          <div class="popup-boosts-star-container"><img alt="" class="popup-boosts-star" ref={img} /></div>
+          {/* 24 px of room above and below the star */}
+          <MediaHeader.Sticker size={168} element={() => <Star3D kind={stars() ? 'stars' : 'premium'} size={120} />} />
           <MediaHeader.Title size={20}>{i18n('BoostsViaGifts.Title')}</MediaHeader.Title>
           <MediaHeader.Subtitle>{i18n(isPrepaid() && prepaidGiveaway._ === 'prepaidGiveaway' ? 'BoostingGetMoreBoosts' : 'BoostingGetMoreBoosts2')}</MediaHeader.Subtitle>
         </MediaHeader>
@@ -630,11 +637,6 @@ export default async function showBoostsViaGiftsPopup(
       </>
     );
 
-    // after mount: `decode()` on an image still being moved into the tree rejects as "broken"
-    onMount(() => {
-      renderImageFromUrl(img, `assets/img/premiumboostsstar${window.devicePixelRatio > 1 ? '@2x' : ''}.png`);
-    });
-
     const createGiveawayStoreInput = async(): Promise<InputStorePaymentPurpose> => {
       const peers = await Promise.all(peerIds().map((peerId) => rootScope.managers.appPeersManager.getInputPeerById(peerId)));
 
@@ -653,10 +655,9 @@ export default async function showBoostsViaGiftsPopup(
 
       if(stars()) {
         return {
-          ...starsOption(),
           ...common,
-          _: 'inputStorePaymentStarsGiveaway',
-          users: starsWinner().users
+          ...pickKeys(starsPrize(), ['stars', 'users', 'currency', 'amount']),
+          _: 'inputStorePaymentStarsGiveaway'
         };
       }
 

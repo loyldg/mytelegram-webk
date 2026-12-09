@@ -63,9 +63,39 @@ export const TIMESTAMP_REG_EXP = '(?:\\s|^)((?:(\\d{1,2}):(?:[0-5]?[0-9])|(?:\\d
 export const BOT_COMMAND_REG_EXP = '\\/([a-zA-Z\\d_]{1,32})(?:@(' + USERNAME_REG_EXP + '))?(\\b|$)';
 const TAG_REG_EXP = '(?:#[' + ALPHA_NUMERIC_REG_EXP + ']{2,64}|\\$[A-Z]{1,8}(?![A-Z\\d_]))(?:@' + USERNAME_REG_EXP + ')?';
 export const FULL_REG_EXP = new RegExp('(^| )(@)(' + USERNAME_REG_EXP + ')|(' + URL_REG_EXP + ')|(\\n)|(' + emojiRegExp + ')|(^|[\\s\\(\\]])(' + TAG_REG_EXP + ')|(^|\\s)' + BOT_COMMAND_REG_EXP + '|' + TIMESTAMP_REG_EXP + '', 'i');
+// * all a custom emoji may stand for: one emoji and nothing else. The server keeps a custom emoji only over one emoji,
+// * and a field draws a custom emoji as its picture alone, whatever text it carries. U+FE0F only asks for the emoji look
+// * and shows nothing of its own: a stray one after an emoji that has that look already (a sticker set's `😀️`) leaves
+// * it the one emoji
+export const SINGLE_EMOJI_REG_EXP = new RegExp(`^(?:${emojiRegExp})\\ufe0f?$`);
+
+/*
+ * Characters a text is not drawn as. A link whose text holds one reads otherwise than it goes: the browser drops some
+ * of them from an address (tabs, line breaks, a word joiner in a host name), others draw nothing in their place or
+ * turn the letters after them around.
+ *
+ * Invisible: controls (an inline formula's marker among them) and format characters — direction embeddings,
+ * overrides and isolates, zero-width spaces, word joiners, soft hyphens, fillers. Left out are the joiners and
+ * variation selectors that belong to the letters and emoji around them, and the direction marks (LRM, RLM, ALM),
+ * which only order what is around them and change nothing inside a text isolated left to right, as a link that
+ * reads as its address is.
+ */
+const INVISIBLE_CHARACTER = '(?![\\p{Join_Control}\\p{Variation_Selector}\\u200e\\u200f\\u061c])[\\p{Cc}\\p{Cf}\\p{Default_Ignorable_Code_Point}]';
+
+export const INVISIBLE_CHARACTER_REG_EXP = new RegExp(INVISIBLE_CHARACTER, 'u');
+
+/** Invisible characters and blank space: an address has none, and a run of it carries the rest of one out of sight. */
+export const BLANK_CHARACTER_REG_EXP = new RegExp('[\\s\\u2800]|' + INVISIBLE_CHARACTER, 'u');
+
 export const EMAIL_REG_EXP = /^(([^<>()[\]\\.,;:\s@\"]+(\.[^<>()[\]\\.,;:\s@\"]+)*)|(\".+\"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/;
 // const markdownTestRegExp = /[`_*@~]/;
-export const MARKDOWN_REG_EXP = /(^|\s|\n)(````?)([\s\S]+?)(````?)([\s\n\.,:?!;]|$)|(^|\s|\x01)(`|~~|\*\*|__|_-_|\|\|)([^\n]+?)\7([\x01\s\.,:?!;]|$)|@(\d+)\s*\((.+?)\)|(\[(.+?)\]\((.+?)\))/m;
+// * every opening has one place where it can close, so that text which opens much and closes nothing is read once:
+// * - a code block or an inline entity does not run over the next opening of its own kind: the same symbol before text,
+// *   after whitespace or after what a match can end with (parseMarkdown goes on right behind each match);
+// * - a link's text holds brackets, and its address parentheses, only in pairs.
+// * With anything allowed there, a line was read again to its end from every opening in it: 24000 characters of `[`
+// * and `](` took minutes (a link tried every pair of them), and 100000 of " `a" seconds
+export const MARKDOWN_REG_EXP = /(^|\s|\n)(````?)((?:(?![\s\x01.,:?!;)]```(?!`?(?:[\s.,:?!;]|$)))[\s\S])+?)(````?)([\s\n\.,:?!;]|$)|(^|\s|\x01)(`|~~|\*\*|__|_-_|\|\|)((?:(?![\s\x01.,:?!;)]\7(?![\x01\s.,:?!;]|$))[^\n])+?)\7([\x01\s\.,:?!;]|$)|(\[((?:[^\[\]\n]|\[[^\[\]\n]*\])+)\]\(((?:[^()\n]|\([^()\n]*\))+)\))/m;
 export const SITE_HASHTAGS: {[siteName: string]: string} = {
   'Telegram': 'tg://search_hashtag?hashtag={1}',
   'Twitter': 'https://twitter.com/hashtag/{1}',

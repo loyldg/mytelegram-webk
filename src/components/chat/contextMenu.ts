@@ -10,10 +10,17 @@ import showSendNowPopup from '@components/popups/sendNow';
 import {toastNew} from '@components/toast';
 import I18n, {i18n, LangPackKey} from '@lib/langPack';
 import findUpClassName from '@helpers/dom/findUpClassName';
+import {createRoot} from 'solid-js';
+import usePeerTranslation from '@hooks/usePeerTranslation';
 import getSelectionElementFromTarget from '@components/chat/getSelectionElementFromTarget';
+import attachMessageTap from '@components/chat/messageTap';
+import getBubbleFullMid from '@components/chat/getBubbleFullMid';
+import {canReactToMessage, getQuickReaction, QuickReaction} from '@components/chat/quickReaction';
+import {isRichMessageActionTarget} from '@components/chat/bubbles/richMessageTargets';
 import cancelEvent from '@helpers/dom/cancelEvent';
 import {attachClickEvent, simulateClickEvent} from '@helpers/dom/clickEvent';
 import isSelectionEmpty from '@helpers/dom/isSelectionEmpty';
+import {getWidgetSelectedText} from '@lib/widgetSandbox/selection';
 import {Message, Poll, Chat as MTChat, MessageEntity, MessageMedia, InputStickerSet, StickerSet, Document, Reaction, Photo, SponsoredMessage, TextWithEntities, TodoItem, TodoCompletion, MessageReplyHeader, PollAnswer} from '@layer';
 import assumeType from '@helpers/assumeType';
 import showSponsoredPopup from '@components/popups/sponsored';
@@ -65,6 +72,10 @@ import InputField from '@components/inputField';
 import getMainGroupedMessage from '@appManagers/utils/messages/getMainGroupedMessage';
 import SolidJSHotReloadGuardProvider, {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import getRichSelection from '@helpers/dom/getRichSelection';
+import {getSingleTextSelection} from '@components/chat/messageTextCopy';
+import cancelSelection from '@helpers/dom/cancelSelection';
+import {getRichQuoteSelection, makeRichQuoteOfSelection} from '@components/chat/richQuoteSelection';
+import {listenRichMessageCopy} from '@components/chat/richMessageCopy';
 import detectLanguageForTranslation from '@helpers/detectLanguageForTranslation';
 import {getMessageSourceText} from '@stores/peerLanguage';
 import {showAdReport, showMessageReport} from '@components/popups/reportAd';
@@ -102,18 +113,20 @@ import {findRegisteredMediaPeekElement, getRegisteredMediaPeekSource} from '@com
 import copyMessageMediaWithFeedback from '@components/copyMessageMediaWithFeedback';
 import isEphemeralMessage from '@appManagers/utils/messages/isEphemeralMessage';
 import isAnchoredEphemeralMessage from '@appManagers/utils/messages/isAnchoredEphemeralMessage';
-import canReplyToEphemeralMessage from '@appManagers/utils/messages/canReplyToEphemeralMessage';
-import {flattenRichMessageSummary} from '@lib/richMessage';
+import isLocalMessage from '@appManagers/utils/messages/isLocalMessage';
+import canReplyToMessage from '@appManagers/utils/messages/canReplyToMessage';
+import {flattenRichMessageSummary, isRichMessagePart} from '@lib/richMessage';
 import verifyMenuItem from '@helpers/verifyMenuItem';
 import getStickeredMedia from '@appManagers/utils/stickers/getStickeredMedia';
 import {getStickerSetInputById} from '@appManagers/utils/stickers/getStickerSetInput';
 import getDocumentNameToCopy from '@appManagers/utils/docs/getDocumentNameToCopy';
 import {copyPhoneNumber} from '@helpers/copyContact';
 import getGiftMessageSendAction from '@appManagers/utils/messages/getGiftMessageSendAction';
+import isContentProtected from '@lib/widgetSandbox/protection';
 import getNoForwardsInfo from '@components/chat/noForwardsInfo';
 import canLookupMessageAuthor from '@appManagers/utils/messages/canLookupMessageAuthor';
 import canDeletePollAnswer from '@appManagers/utils/polls/canDeletePollAnswer';
-import tsNow from '@helpers/tsNow';
+import {serverNow} from '@helpers/tsNow';
 import blockUserWithConfirmation from '@components/blockUser';
 import {isWalletAvailable, isWalletReleased} from '@lib/wallet/release';
 
@@ -207,6 +220,43 @@ export function getSponsoredMessageButtons(options: {
     }]
 }
 
+// * what a tap on takes itself, never the message's menu: links, names, replies, media, controls of any kind (a rich
+// * message's buttons and the media its page opens, a checklist's items). What takes a tap elsewhere stops its press
+// * or cancels its click (`attachMessageTap`)
+const MESSAGE_TAP_TAKEN_SELECTOR = [
+  '.name',
+  '.peer-title',
+  '.reply',
+  '.document',
+  '.audio',
+  // 'avatar-element',
+  'a',
+  '.bubble-beside-button',
+  'replies-element',
+  '[data-saved-from]:not(.bubble)',
+  'poll-element',
+  '.attachment',
+  '.reply-markup-button',
+  '.bubble-view-button',
+  '.webpage',
+  '.bubbles-group-avatar',
+  '.bubble-service-button',
+  '.time-widget-network',
+  'reaction-element',
+  '.code-header-button',
+  'button',
+  'input',
+  'label',
+  '[role="button"]',
+  '[role="checkbox"]',
+  // * a poll's answer of one choice
+  '[role="radio"]'
+].join(', ');
+
+function isMessageTapTaken(target: EventTarget) {
+  return !!(target as HTMLElement).closest(MESSAGE_TAP_TAKEN_SELECTOR) || isRichMessageActionTarget(target);
+}
+
 export default class ChatContextMenu {
   private buttons: ChatContextMenuButton[];
   private element: HTMLElement;
@@ -221,7 +271,10 @@ export default class ChatContextMenu {
    */
   private richMedia: CopyableMedia;
   private isTextSelected: boolean;
+  /** Text selected in the message's widget (getWidgetSelectedText): copied as it is, none of the text actions take it. */
+  private isWidgetTextSelected: boolean;
   private isTextFromMultipleMessagesSelected: boolean;
+  private selectedText: ReturnType<typeof getSingleTextSelection>;
   private isAnchorTarget: boolean;
   private isUsernameTarget: boolean;
   private isEmailTarget: boolean;
@@ -273,6 +326,8 @@ export default class ChatContextMenu {
     this.listenerSetter = new ListenerSetter();
     this.attachListenerSetter = new ListenerSetter();
     this.middleware = getMiddleware();
+    // * a selection in a rich message copies its blocks, by the keyboard as by Copy here
+    listenRichMessageCopy();
   }
 
   public attachTo(element: HTMLElement) {
@@ -317,40 +372,23 @@ export default class ChatContextMenu {
         listenerOptions: {capture: true}
       });
 
-      attachClickEvent(element, (e) => {
-        if(this.chat.selection.isSelecting) {
-          return;
-        }
+      attachMessageTap({
+        element,
+        listenerSetter: this.attachListenerSetter,
+        getBubble: (e) => {
+          if(this.chat.selection.isSelecting || isMessageTapTaken(e.target)) {
+            return;
+          }
 
-        this.chat.log('touchend', e);
-
-        const badSelectors = [
-          '.name',
-          '.peer-title',
-          '.reply',
-          '.document',
-          '.audio',
-          // 'avatar-element',
-          'a',
-          '.bubble-beside-button',
-          'replies-element',
-          '[data-saved-from]:not(.bubble)',
-          'poll-element',
-          '.attachment',
-          '.reply-markup-button',
-          '.bubble-view-button',
-          '.webpage',
-          '.bubbles-group-avatar',
-          '.bubble-service-button'
-        ];
-        const good = !(e.target as HTMLElement).closest(badSelectors.join(', '));
-        if(good) {
-          cancelEvent(e);
-          // onContextMenu((e as TouchEvent).changedTouches[0]);
-          // onContextMenu((e as TouchEvent).changedTouches ? (e as TouchEvent).changedTouches[0] : e as MouseEvent);
-          this.onContextMenu(e);
+          return getSelectionElementFromTarget(e.target);
+        },
+        canDoubleTap: (bubble) => !!this.getQuickReactionMessage(bubble) && this.quickReactions.get(bubble) !== null,
+        onPress: (bubble) => void this.prepareQuickReaction(bubble),
+        onTap: this.onContextMenu,
+        onDoubleTap: (bubble) => {
+          void this.sendQuickReaction(bubble).catch((error) => this.chat.log('quick reaction error', error));
         }
-      }, {listenerSetter: this.attachListenerSetter});
+      });
     } else attachContextMenuListener({
       element,
       callback: this.onContextMenu,
@@ -398,6 +436,50 @@ export default class ChatContextMenu {
         contextMenuController.close();
       }
     });
+  }
+
+  /**
+   * The message a double tap on a bubble can put a quick reaction on: one the reactions menu reacts to, but not in Saved
+   * Messages, whose reactions are tags (the hover button does not come there either)
+   */
+  private getQuickReactionMessage(bubble: HTMLElement) {
+    const {chat} = this;
+    if(
+      chat.selection.isSelecting ||
+      chat.type === ChatType.Logs ||
+      chat.type === ChatType.Static ||
+      chat.peerId === rootScope.myId
+    ) {
+      return;
+    }
+
+    const message = chat.getMessage(getBubbleFullMid(bubble));
+    return canReactToMessage(message) ? message : undefined;
+  }
+
+  // * the bubbles a double tap has a quick reaction for, or has none for (`null`), looked up anew as every press on them
+  // * begins (the chat's reactions may have changed since): a tap waits for a second one only where it has one, or has
+  // * not heard yet
+  private quickReactions = new WeakMap<HTMLElement, QuickReaction | null>();
+  private quickReactionLookups = new WeakSet<HTMLElement>();
+  private async prepareQuickReaction(bubble: HTMLElement) {
+    const {managers} = this;
+    const message = this.getQuickReactionMessage(bubble);
+    if(!message || this.quickReactionLookups.has(bubble)) return;
+    this.quickReactionLookups.add(bubble);
+    const quickReaction = await getQuickReaction(managers, message).catch(noop);
+    this.quickReactionLookups.delete(bubble);
+    this.quickReactions.set(bubble, quickReaction || null);
+  }
+
+  private async sendQuickReaction(bubble: HTMLElement) {
+    const {chat, managers} = this;
+    const message = this.getQuickReactionMessage(bubble);
+    if(!message) return;
+    const peerId = chat.peerId;
+    const quickReaction = await getQuickReaction(managers, message);
+    if(!quickReaction || chat.peerId !== peerId || !bubble.isConnected || chat.selection.isSelecting) return;
+    chat.sendReaction(quickReaction);
   }
 
   public onContextMenu = (e: MouseEvent | Touch | TouchEvent) => {
@@ -482,7 +564,9 @@ export default class ChatContextMenu {
       this.messagePeerId = bubble ? bubble.dataset.peerId.toPeerId() : undefined;
       this.peerId = this.messagePeerId ?? this.chat.peerId;
       this.target = e.target as HTMLElement;
-      this.isTextSelected = !isSelectionEmpty();
+      // a widget's selected text is not the message's: copying it is all there is to do with it
+      this.isWidgetTextSelected = !!(bubble && getWidgetSelectedText(bubble));
+      this.isTextSelected = !this.isWidgetTextSelected && !isSelectionEmpty();
       this.isAnchorTarget = this.target.tagName === 'A' && (
         (this.target as HTMLAnchorElement).target === '_blank' ||
         this.target.classList.contains('anchor-url')
@@ -497,12 +581,12 @@ export default class ChatContextMenu {
         return;
       }
 
-      if(this.isTextSelected) {
-        const range = getAppWindow().getSelection().getRangeAt(0);
-        this.isTextFromMultipleMessagesSelected = findUpClassName(range.startContainer.parentElement, 'spoilers-container') !== findUpClassName(range.endContainer.parentElement, 'spoilers-container');
-      } else {
-        this.isTextFromMultipleMessagesSelected = false;
-      }
+      // * the message the selected text is of, the selection cut to its text: a triple click puts the
+      // * selection's ends on the elements around a line, not in its text
+      this.selectedText = this.isTextSelected ?
+        getSingleTextSelection(getAppWindow().getSelection().getRangeAt(0), '.spoilers-container') :
+        undefined;
+      this.isTextFromMultipleMessagesSelected = this.isTextSelected && !this.selectedText;
 
       this.sponsoredMessage = isSponsored ? (bubble as any).message.sponsoredMessage : undefined;
 
@@ -634,6 +718,8 @@ export default class ChatContextMenu {
         this.target = null;
         // * the chat outlives its bubbles: a kept bubble stayed in memory after it left the DOM
         this.bubble = undefined;
+        // * the selection's message too: it points into the chat's bubbles as well
+        this.selectedText = undefined;
         this.viewerPeerId = undefined;
         this.canOpenReactedList = undefined;
         cleanup();
@@ -943,6 +1029,11 @@ export default class ChatContextMenu {
 
     const isGif = this.getMessageDocument()?.type === 'gif';
 
+    // * copying the selected text, or anything that hands it out to be copied (the search field)
+    const canCopySelectedText = () => this.canCopyText() &&
+      !!((this.message as Message.message).message || (this.message as Message.message).rich_message) &&
+      this.isTextSelected;
+
     const verifyFavoriteSticker = async(toAdd: boolean) => {
       const doc = this.getMessageDocument();
       if(!doc?.sticker && !isGif) {
@@ -1054,29 +1145,33 @@ export default class ChatContextMenu {
       verify: async() => /* await this.chat.canSend() && */
         !isEphemeralMessage(this.message) &&
         !isAnchoredEphemeralMessage(this.message) &&
-        !this.message.pFlags.is_outgoing &&
-        !!this.chat.input.messageInput &&
-        !!(this.message as Message.message).message &&
+        !isLocalMessage(this.message) &&
+        this.hasComposer() &&
+        !!((this.message as Message.message).message || (this.message as Message.message).rich_message) &&
         this.isTextSelected &&
         !this.isTextFromMultipleMessagesSelected &&
-        (!this.chat.peerTranslation.enabled() || this.message.pFlags.out) &&
-        (this.chat.bubbles.canForward(this.message) || this.chat.canSend()) &&
-        (() => {
+        // * the text shown is a translation, one's own messages' too: a quote is of the original
+        !this.isShownTranslated() &&
+        // * a reply that cannot be typed here goes to another chat, which a protected message never may
+        (this.chat.bubbles.canForward(this.message) || await this.chat.canReplyHere()) &&
+        // * a rich message's quote takes a date or a formula whole by itself
+        ((this.message as Message.message).rich_message ? (() => {
+          const selected = getRichQuoteSelection(this.selectedText.range);
+          return !!selected && !!makeRichQuoteOfSelection(selected, Infinity);
+        })() : (() => {
           const {date} = getMarkupInSelection(['date'], true);
           return !date.elements[0] || isNodeFullyInsideRange(getAppWindow().getSelection().getRangeAt(0), getLinkFirstChild(date.elements[0]));
-        })()
+        })())
     }, {
       icon: 'reply',
       text: 'Reply',
       onClick: this.onReplyClick,
       verify: async() => !this.isLegacy &&
-        !(isEphemeralMessage(this.message) && !canReplyToEphemeralMessage(this.message)) &&
-        !isAnchoredEphemeralMessage(this.message) &&
+        canReplyToMessage(this.message) &&
         // await this.chat.canSend() &&
-        !this.message.pFlags.is_outgoing &&
-        !!this.chat.input.messageInput &&
+        this.hasComposer() &&
         this.chat.type !== ChatType.Scheduled &&
-        (this.chat.bubbles.canForward(this.message) || this.chat.canSend())/* ,
+        (this.chat.bubbles.canForward(this.message) || await this.chat.canReplyHere())/* ,
       cancelEvent: true */
     }, {
       icon: 'bubblereply',
@@ -1127,14 +1222,14 @@ export default class ChatContextMenu {
       welcome: true,
       onClick: this.onEditClick,
       verify: async() => (await this.managers.appMessagesManager.canEditMessage(this.message, 'text')) &&
-        !!this.chat.input.messageInput ||
+        this.hasComposer() ||
         (this.message._ === 'message' && this.message.pFlags?.out && this.message.suggested_post && !this.message.suggested_post.pFlags?.accepted && !this.message.suggested_post.pFlags?.rejected)
     }, {
       icon: 'brush',
       text: getEditMediaLangKey(this.message as Message.message),
       onClick: this.onEditMediaClick,
       verify: async() => canEditMessageMediaWithEditor(this.message as Message.message) &&
-        !!this.chat.input.messageInput &&
+        this.hasComposer() &&
         await this.managers.appMessagesManager.canEditMessage(this.message, 'text')
     }, {
       icon: 'plusround',
@@ -1159,6 +1254,7 @@ export default class ChatContextMenu {
       verify: () => this.canCopyText() &&
         !!this.selectedMessagesText &&
         !this.isTextSelected &&
+        !this.isWidgetTextSelected &&
         (!this.isAnchorTarget || (this.message as Message.message).message !== this.target.innerText)
     }, {
       icon: 'copy',
@@ -1170,9 +1266,7 @@ export default class ChatContextMenu {
       text: 'Chat.CopySelectedText',
       welcome: true,
       onClick: this.onCopyClick,
-      verify: () => this.canCopyText() &&
-        !!((this.message as Message.message).message || (this.message as Message.message).rich_message) &&
-        this.isTextSelected
+      verify: () => (this.isWidgetTextSelected && this.canCopyText()) || canCopySelectedText()
     }, this.copyMediaButton = {
       icon: 'copy',
       text: 'MediaViewer.Context.Copy',
@@ -1194,8 +1288,8 @@ export default class ChatContextMenu {
         const selection = getAppWindow().getSelection();
         this.chat.initSearch({query: selection.toString()});
       },
-      verify: () => !!((this.message as Message.message).message || (this.message as Message.message).rich_message) &&
-        this.isTextSelected
+      // * the search field would hand protected text out to be copied
+      verify: canCopySelectedText
     }, {
       icon: 'copy',
       text: 'Message.Context.Selection.Copy',
@@ -1256,6 +1350,7 @@ export default class ChatContextMenu {
         const message = this.message;
         const messageLanguage = this.messageLanguage;
         const isTextSelected = this.isTextSelected;
+        const noForwards = !this.canCopyText();
 
         if(!this.chat.peerTranslation.canTranslate(true)) {
           hotReloadGuard.showPremiumPopup({feature: 'translations'});
@@ -1274,7 +1369,8 @@ export default class ChatContextMenu {
             peerId: textWithEntities ? peerId : message.peerId,
             textWithEntities,
             message: textWithEntities ? undefined : message as Message.message,
-            detectedLanguage: messageLanguage
+            detectedLanguage: messageLanguage,
+            noForwards
           }, SolidJSHotReloadGuardProvider);
         }
       },
@@ -1282,7 +1378,7 @@ export default class ChatContextMenu {
     }, {
       // * a transfer in a chat with someone: Grams back to them, as iOS offers it on the transfer itself
       icon: 'wallet',
-      text: 'Wallet.SendMoney',
+      text: 'WalletSendMoney',
       onClick: () => {
         const userId = this.peerId.toUserId();
         import('@components/wallet').then(({default: showWalletPopup}) => showWalletPopup({send: {userId}, fromChat: true}));
@@ -1304,7 +1400,7 @@ export default class ChatContextMenu {
         !this.isLegacy &&
         await this.managers.appPeersManager.isChannel(this.peerId) &&
         !this.chat.isMonoforum &&
-        !this.message.pFlags.is_outgoing
+        !isLocalMessage(this.message)
     }, {
       icon: 'pin',
       text: 'Message.Context.Pin',
@@ -1313,7 +1409,7 @@ export default class ChatContextMenu {
         !isAnchoredEphemeralMessage(this.message) &&
         !this.isLegacy &&
         !this.chat.isMonoforum &&
-        !this.message.pFlags.is_outgoing &&
+        !isLocalMessage(this.message) &&
         this.message._ !== 'messageService' &&
         !this.message.pFlags.pinned &&
         await this.managers.appPeersManager.canPinMessage(this.message.peerId) &&
@@ -1407,7 +1503,7 @@ export default class ChatContextMenu {
       verify: () => !isAnchoredEphemeralMessage(this.message) &&
         !this.noForwards &&
         this.chat.type !== ChatType.Scheduled &&
-        (!this.message.pFlags.is_outgoing || this.message.fromId === SERVICE_PEER_ID) &&
+        (!isLocalMessage(this.message) || this.message.fromId === SERVICE_PEER_ID) &&
         this.message._ !== 'messageService'
     }, {
       icon: 'forward',
@@ -1447,7 +1543,7 @@ export default class ChatContextMenu {
       },
       verify: () => !this.message.pFlags.out &&
         this.message._ === 'message' &&
-        !this.message.pFlags.is_outgoing &&
+        !isLocalMessage(this.message) &&
         (
           isEphemeralMessage(this.message) || isAnchoredEphemeralMessage(this.message) ?
             !this.chat.selection.isSelecting :
@@ -1787,7 +1883,10 @@ export default class ChatContextMenu {
       {
         icon: completion ? 'checklist_undone' : 'checklist_done',
         text: completion ? 'ChecklistUncheck' : 'ChecklistCheck',
-        verify: () => message.media.todo.pFlags.others_can_complete || message.fromId === this.managers.rootScope.myId,
+        // * as the checklist's bubble takes it: not a forward of someone's, not yet delivered, not scheduled - and one's
+        // * own checklist unless others may complete it too
+        verify: () => !message.fwd_from && !message.pFlags.is_outgoing && !(message as Message.message).pFlags.is_scheduled &&
+          (message.media.todo.pFlags.others_can_complete || this.chat.isOurMessage(message)),
         onClick: () => {
           this.managers.appMessagesManager.updateTodo({
             peerId: message.peerId,
@@ -1850,15 +1949,15 @@ export default class ChatContextMenu {
     const deletePeriod = this.chat.appConfig.poll_answer_delete_period;
     const canReply = !this.isLegacy &&
       !message.pFlags.is_outgoing &&
-      !!this.chat.input.messageInput &&
+      this.hasComposer() &&
       this.chat.type !== ChatType.Scheduled &&
-      (this.chat.bubbles.canForward(message) || await this.chat.canSend());
+      (this.chat.bubbles.canForward(message) || await this.chat.canReplyHere());
     const canCopyLink = !!this.linkToMessage;
     const canDelete = canDeletePollAnswer({
       poll: message.media.poll,
       answer: pollAnswer,
       myId: rootScope.myId,
-      now: tsNow(true) + await managers.timeManager.getServerTimeOffset(),
+      now: serverNow(await managers.timeManager.getServerTimeOffset()),
       deletePeriod
     });
     const addedByPeerId = pollAnswer?.added_by && getPeerId(pollAnswer.added_by);
@@ -1997,6 +2096,27 @@ export default class ChatContextMenu {
   ) {
     return ChatContextMenu.canDownload(message, withTarget, noForwards, container) &&
       canCopyMediaToClipboard(getMediaFromMessage(message, true));
+  }
+
+  /**
+   * Whether the section writes messages: the pinned messages show their bar in the composer's place, and start neither a
+   * reply nor an edit there (tdesktop's Context::Pinned offers neither)
+   */
+  /** Whether the bubble shows the message's text translated: by its own peer's setting, as its body reads it */
+  private isShownTranslated() {
+    if(!this.chat.bubbles.contexts.get(this.bubble)?.canTranslate) return false;
+    const {peerId} = this.message;
+    if(peerId === this.chat.peerId) return this.chat.peerTranslation.enabled();
+    // * a migrated group's history, in its supergroup, goes by the group's own
+    return createRoot((dispose) => {
+      const enabled = usePeerTranslation(peerId).enabled();
+      dispose();
+      return enabled;
+    });
+  }
+
+  private hasComposer() {
+    return !!this.chat.input.messageInput && this.chat.type !== ChatType.Pinned;
   }
 
   private getMessageWithText() {
@@ -2171,15 +2291,8 @@ export default class ChatContextMenu {
     let reactionsMenuPosition: 'horizontal' | 'vertical';
     if(
       this.chat.type !== ChatType.Logs &&
-      this.message &&
-      (this.message._ === 'message' || (this.message._ === 'messageService' && this.message.pFlags.reactions_are_possible)) &&
+      canReactToMessage(this.message) &&
       !this.chat.selection.isSelecting &&
-      !this.message.pFlags.is_outgoing &&
-      !(this.message._ === 'message' && this.message.pFlags.is_scheduled) &&
-      !this.message.pFlags.local &&
-      !isEphemeralMessage(this.message) &&
-      // a welcome template's id is no message's id: nothing to react to (desktop's `canReact`)
-      !(this.message as Message.message).pFlags.welcome_template &&
       !this.reactionElement
     ) {
       const reactions = this.message.reactions;
@@ -2385,6 +2498,8 @@ export default class ChatContextMenu {
       return peerTitle + ', [' + date + ']';
     })) : [];
 
+    // * one whole rich message is pasted as its blocks, a part of one (the rest not loaded) as its text
+    const richMessage = messages.length === 1 && messages[0].rich_message;
     return prepareTextWithEntitiesForCopying(messages.map((message) => {
       if(message.rich_message) {
         const {text, entities} = flattenRichMessageSummary(message.rich_message);
@@ -2395,7 +2510,7 @@ export default class ChatContextMenu {
         text: message.message,
         entities: (message as Message.message).totalEntities || message.entities
       };
-    }), meta);
+    }), meta, richMessage && !isRichMessagePart(richMessage) ? richMessage.blocks : undefined);
   }
 
   private onSendScheduledClick = async() => {
@@ -2410,7 +2525,7 @@ export default class ChatContextMenu {
     const {peerId, message} = this;
     const replyTo = this.chat.input.getChatInputReplyToFromMessage(message);
 
-    if(!await this.chat.canSend()) {
+    if(!await this.chat.canReplyHere()) {
       replyTo.replyToPeerId = peerId;
       this.chat.input.createReplyPicker(replyTo);
       return;
@@ -2424,7 +2539,7 @@ export default class ChatContextMenu {
     const replyTo = this.chat.input.getChatInputReplyToFromMessage(message);
     replyTo.replyToPollOption = pollAnswer.option;
 
-    if(!await this.chat.canSend()) {
+    if(!await this.chat.canReplyHere()) {
       replyTo.replyToPeerId = peerId;
       this.chat.input.createReplyPicker(replyTo);
       return;
@@ -2551,16 +2666,7 @@ export default class ChatContextMenu {
    * like any other.
    */
   private get contentNoForwards() {
-    const message = this.message as Message.message;
-    if(message?.pFlags?.welcome_template) {
-      return false;
-    }
-
-    if(isAnchoredEphemeralMessage(message)) {
-      return !!message.pFlags.noforwards || this.chat.noForwards;
-    }
-
-    return this.noForwards;
+    return isContentProtected(this.message, {canForward: !this.noForwards, chatNoForwards: this.chat.noForwards});
   }
 
   private canCopyText() {
@@ -2568,7 +2674,7 @@ export default class ChatContextMenu {
   }
 
   private onCopyClick = async() => {
-    if(isSelectionEmpty()) {
+    if(!this.isWidgetTextSelected && isSelectionEmpty()) {
       const {text, html} = this.selectedMessagesText;
       copyTextToClipboard(text, html);
     } else {
@@ -2674,12 +2780,24 @@ export default class ChatContextMenu {
   };
 
   private getQuotedText() {
-    return getRichSelection(this.target);
+    return getRichSelection(this.selectedText?.element ?? this.target, this.selectedText?.range);
   }
 
   private onQuoteClick = async() => {
     const messageWithText = this.getMessageWithText();
-    const {peerId} = messageWithText;
+    if((messageWithText as Message.message).rich_message) {
+      // * what the selection takes of the message as it is drawn, read before anything can change either
+      const selected = this.selectedText && getRichQuoteSelection(this.selectedText.range);
+      cancelSelection();
+      const appConfig = await this.managers.apiManager.getAppConfig();
+      const quote = selected && makeRichQuoteOfSelection(selected, appConfig.quote_length_max ?? 1024);
+      if(quote) {
+        await this.replyWithQuote(messageWithText, quote);
+      }
+
+      return;
+    }
+
     let {text: value, entities = [], offset: startIndex} = this.getQuotedText();
 
     const appConfig = await this.managers.apiManager.getAppConfig();
@@ -2701,22 +2819,24 @@ export default class ChatContextMenu {
       });
     }
 
-    const quote: ChatInputReplyTo['replyToQuote'] = {
+    await this.replyWithQuote(messageWithText, {
       text: value,
       entities: entities.length ? entities : undefined,
       offset: startIndex
-    };
+    });
+  };
 
-    const replyTo = this.chat.input.getChatInputReplyToFromMessage(messageWithText, quote);
+  private async replyWithQuote(message: MyMessage, quote: ChatInputReplyTo['replyToQuote']) {
+    const replyTo = this.chat.input.getChatInputReplyToFromMessage(message, quote);
 
-    if(!await this.chat.canSend()) {
-      replyTo.replyToPeerId = peerId;
+    if(!await this.chat.canReplyHere()) {
+      replyTo.replyToPeerId = message.peerId;
       this.chat.input.createReplyPicker(replyTo);
       return;
     }
 
     this.chat.input.initMessageReply(replyTo);
-  };
+  }
 
   private onStatisticsClick = () => {
     this.chat.topbar.appSidebarRight.createTab(AppStatisticsTab).open(this.messagePeerId.toChatId(), this.mid);
@@ -2782,13 +2902,13 @@ export default class ChatContextMenu {
   private async handleRepay() {
     if(!('repayRequest' in this.message) || !this.message.repayRequest) return;
 
-    const preparedPaymentResult = await this.chat.input.paidMessageInterceptor.prepareStarsForPayment(
-      this.message.repayRequest.messageCount
-    );
+    const {repayRequest} = this.message;
+    const {paidMessageInterceptor} = this.chat.input;
+    const preparedPaymentResult = await paidMessageInterceptor.prepareStarsForPayment(repayRequest.messageCount);
 
     if(preparedPaymentResult === PAYMENT_REJECTED) return;
 
-    this.managers.appMessagesManager.confirmRepayRequest(this.message.repayRequest.id, preparedPaymentResult);
+    paidMessageInterceptor.confirmRepayRequests([repayRequest], preparedPaymentResult);
   }
 
   public static onDownloadClick(messages: MyMessage | MyMessage[], noForwards?: boolean, container?: HTMLElement): DownloadBlob | DownloadBlob[] {

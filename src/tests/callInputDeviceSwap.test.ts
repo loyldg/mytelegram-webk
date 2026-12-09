@@ -8,7 +8,6 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@helpers/dom/safePlay', () => ({default: vi.fn()}));
-vi.mock('@environment/webpSupport', () => ({default: true}));
 vi.mock('@lib/calls/helpers/getAudioConstraints', () => ({
   default: (deviceId?: string) => ({deviceId})
 }));
@@ -31,7 +30,10 @@ import CallInstanceBase from '@lib/calls/callInstanceBase';
 import CallInstance from '@lib/calls/callInstance';
 import CALL_STATE from '@lib/calls/callState';
 import deferred from './helpers/deferred';
+import {makeSender, makeStream} from '@/tests/helpers/callMedia';
+import {setAppWindow} from '@helpers/appWindow';
 import createSerializedQueue from '@helpers/createSerializedQueue';
+import pause from '@helpers/schedulers/pause';
 
 type FakeTrack = MediaStreamTrack & {enabled: boolean, stop: ReturnType<typeof vi.fn>};
 
@@ -48,12 +50,7 @@ function makeP2pInstance(oldTrack: FakeTrack) {
   const fallbackTrack = makeTrack();
   fallbackTrack.enabled = false;
   const fallbackStream = makeStream(fallbackTrack);
-  const sender = {
-    track: oldTrack as MediaStreamTrack,
-    replaceTrack: vi.fn(async(track: MediaStreamTrack) => {
-      sender.track = track;
-    })
-  };
+  const sender = makeSender(oldTrack);
   const state = {
     senders: {audio: sender},
     silence: fallbackStream,
@@ -79,15 +76,6 @@ function makeP2pInstance(oldTrack: FakeTrack) {
 
   return {instance, sender, state};
 }
-
-function makeStream(track: FakeTrack): MediaStream {
-  return {
-    getAudioTracks: () => track.kind === 'audio' ? [track] : [],
-    getVideoTracks: () => track.kind === 'video' ? [track] : [],
-    getTracks: () => [track]
-  } as unknown as MediaStream;
-}
-
 
 class TestCallInstance extends CallInstanceBase<Record<never, never>> {
   public closing = false;
@@ -552,6 +540,80 @@ describe('mid-call camera device swap', () => {
     expect(getCurrentTrack()).toBe(trackB);
     expect(trackA.stop).toHaveBeenCalledTimes(1);
     instance.cleanup();
+  });
+});
+
+describe('P2P camera swap', () => {
+  // * a call with the camera on (its sender and stream, and the black frame that stands in for it), and the camera that
+  // * is to replace it
+  function makeP2pCameraInstance() {
+    const oldTrack = makeTrack('video');
+    const newTrack = makeTrack('video');
+    const {instance, state: audioState} = makeP2pInstance(makeTrack());
+    const sender = makeSender(oldTrack);
+    const blackTrack = makeTrack('video');
+    blackTrack.enabled = false;
+    const state = Object.assign(audioState, {
+      senders: {...audioState.senders, video: sender},
+      streams: {...audioState.streams, ownVideo: makeStream(oldTrack)},
+      blackVideo: makeStream(blackTrack),
+      facingMode: 'user'
+    });
+    return {instance, sender, newTrack, state};
+  }
+
+  // * the browser ends a capture on its own (the camera unplugged): it is turned off the regular way
+  async function expectTurnedOffWhenEnded(instance: CallInstance, track: FakeTrack) {
+    const toggleStream = vi.fn(async() => {});
+    (instance as any).toggleStream = toggleStream;
+    expect(track.onended).toBeTypeOf('function');
+    (track.onended as () => void).call(track);
+    await vi.waitFor(() => expect(toggleStream).toHaveBeenCalledWith('video', false));
+  }
+
+  it('turns a camera picked mid-call off when it is unplugged, as the first one', async() => {
+    const {instance, sender, newTrack} = makeP2pCameraInstance();
+    mocks.getStream.mockResolvedValue(makeStream(newTrack));
+
+    await expect(instance.setInputVideoDeviceId('camera-b')).resolves.toBe(true);
+    expect(sender.replaceTrack).toHaveBeenCalledWith(newTrack);
+    await expectTurnedOffWhenEnded(instance, newTrack);
+  });
+
+  it('keeps a camera picked while the one it replaces is unplugged', async() => {
+    const {instance, sender, newTrack: pickedBefore, state} = makeP2pCameraInstance();
+    mocks.getStream.mockResolvedValue(makeStream(pickedBefore));
+    await instance.setInputVideoDeviceId('camera-b');
+
+    // * the sender takes its tracks in turn, as a peer connection's operations chain does; the new camera's is slow
+    const picked = makeTrack('video');
+    mocks.getStream.mockResolvedValue(makeStream(picked));
+    const slow = deferred();
+    const operations = createSerializedQueue();
+    sender.replaceTrack.mockImplementation((track: MediaStreamTrack) => operations.enqueue(async() => {
+      if(track === picked) await slow.promise;
+      sender.track = track;
+    }));
+
+    const picking = instance.setInputVideoDeviceId('camera-c');
+    await vi.waitFor(() => expect(sender.replaceTrack).toHaveBeenCalledWith(picked));
+    (pickedBefore.onended as () => void).call(pickedBefore);
+    slow.resolve();
+    await expect(picking).resolves.toBe(true);
+    await pause(0);
+
+    expect(state.streams.ownVideo.getVideoTracks()).toEqual([picked]);
+    expect(sender.track).toBe(picked);
+    expect(picked.stop).not.toHaveBeenCalled();
+  });
+
+  it('turns a camera switched to (front / back) off when it is unplugged', async() => {
+    const {instance, sender, newTrack} = makeP2pCameraInstance();
+    mocks.getUserStream.mockResolvedValue(makeStream(newTrack));
+
+    await instance.switchCameraInput();
+    expect(sender.replaceTrack).toHaveBeenCalledWith(newTrack);
+    await expectTurnedOffWhenEnded(instance, newTrack);
   });
 });
 
@@ -1189,15 +1251,6 @@ describe('P2P exclusive video transactions', () => {
     const presentationFallback = makeStream(presentationFallbackTrack);
     const activeVideo = makeStream(activeVideoTrack);
     const activePresentation = makeStream(activePresentationTrack);
-    const makeSender = (initialTrack: FakeTrack) => {
-      const sender = {
-        track: initialTrack as MediaStreamTrack,
-        replaceTrack: vi.fn(async(track: MediaStreamTrack) => {
-          sender.track = track;
-        })
-      };
-      return sender;
-    };
     const videoSender = makeSender(videoFallbackTrack);
     const presentationSender = makeSender(presentationFallbackTrack);
     const videoTransceiver = {
@@ -1310,6 +1363,52 @@ describe('P2P exclusive video transactions', () => {
     expect(harness.activeVideoTrack.stop).not.toHaveBeenCalled();
   });
 
+  // * the stream is on, and the other side's answer without its section has stopped its transceiver: the browser
+  // * refuses replaceTrack from then on
+  function stopByAnswer(harness: ReturnType<typeof makeHarness>, streamType: 'video' | 'presentation') {
+    const isVideo = streamType === 'video';
+    const sender = isVideo ? harness.videoSender : harness.presentationSender;
+    const activeTrack = isVideo ? harness.activeVideoTrack : harness.activePresentationTrack;
+    harness.state.streams[isVideo ? 'ownVideo' : 'ownPresentation'] = isVideo ? harness.activeVideo : harness.activePresentation;
+    sender.track = activeTrack;
+    (isVideo ? harness.videoTransceiver : harness.presentationTransceiver).currentDirection = 'stopped';
+    sender.replaceTrack.mockRejectedValue(new DOMException('stopped sender', 'InvalidStateError'));
+    return activeTrack;
+  }
+
+  it.each(['video', 'presentation'] as const)(
+    'ends the %s capture when turned off after the other side\'s answer stopped its sender',
+    async(streamType) => {
+      const harness = makeHarness();
+      const activeTrack = stopByAnswer(harness, streamType);
+      const isVideo = streamType === 'video';
+
+      const error = await (harness.instance as any).toggleStream(streamType, false).then((): unknown => undefined, (err: unknown) => err);
+
+      expect(activeTrack.stop).toHaveBeenCalledTimes(1);
+      expect(error).toBeUndefined();
+      expect(harness.state.streams[isVideo ? 'ownVideo' : 'ownPresentation']).toBe(isVideo ? harness.videoFallback : harness.presentationFallback);
+      expect((harness.instance as any).sendLocalMediaState).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('switches from the camera to the screen after the other side\'s answer stopped the camera\'s sender', async() => {
+    const harness = makeHarness();
+    const newPresentationTrack = makeTrack('video');
+    const newPresentation = makeStream(newPresentationTrack);
+    stopByAnswer(harness, 'video');
+    (harness.instance as any).sendOffer = vi.fn(async() => {});
+    mocks.getUserStream.mockResolvedValueOnce(newPresentation);
+
+    const error = await (harness.instance as any).toggleStream('presentation', true).then((): unknown => undefined, (err: unknown) => err);
+
+    expect(harness.activeVideoTrack.stop).toHaveBeenCalledTimes(1);
+    expect(error).toBeUndefined();
+    expect(harness.state.streams.ownVideo).toBe(harness.videoFallback);
+    expect(harness.state.streams.ownPresentation).toBe(newPresentation);
+    expect(newPresentationTrack.stop).not.toHaveBeenCalled();
+  });
+
   it('keeps a shared screen\'s resolution under congestion', async() => {
     const harness = makeHarness();
     const newPresentationTrack = makeTrack('video');
@@ -1352,4 +1451,44 @@ describe('P2P exclusive video transactions', () => {
       expect(newTrack.stop).toHaveBeenCalledTimes(1);
     }
   );
+
+  it('refreshes the video tiles in the Document PiP window when the camera is swapped', () => {
+    class FakeMediaStream {
+      constructor(public tracks: MediaStreamTrack[]) {}
+      getVideoTracks() {
+        return this.tracks;
+      }
+
+      removeTrack(track: MediaStreamTrack) {
+        this.tracks = this.tracks.filter((item) => item !== track);
+      }
+
+      addTrack(track: MediaStreamTrack) {
+        this.tracks.push(track);
+      }
+    }
+    vi.stubGlobal('MediaStream', FakeMediaStream);
+
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const pipWindow = frame.contentWindow;
+    const oldTrack = makeTrack('video');
+    const newTrack = makeTrack('video');
+    const stream = new FakeMediaStream([oldTrack]);
+    const tile = pipWindow.document.createElement('video');
+    const assigned: unknown[] = [];
+    let current: unknown = stream;
+    Object.defineProperty(tile, 'srcObject', {get: () => current, set: (value) => { assigned.push(value); current = value; }});
+    pipWindow.document.body.append(tile);
+
+    setAppWindow(pipWindow);
+    try {
+      (Object.create(CallInstanceBase.prototype) as any).swapLocalVideoTrack(oldTrack, newTrack);
+      expect(stream.getVideoTracks()).toEqual([newTrack]);
+      expect(assigned).toEqual([null, stream]); // reassigned, which makes the browser pick the new track up
+    } finally {
+      setAppWindow(window);
+      frame.remove();
+    }
+  });
 });

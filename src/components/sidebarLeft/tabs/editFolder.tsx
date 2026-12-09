@@ -30,6 +30,8 @@ import EditFolderInput from '@components/sidebarLeft/tabs/editFolderInput';
 import getRichValueWithCaret from '@helpers/dom/getRichValueWithCaret';
 import trimRichText from '@lib/richTextProcessor/trimRichText';
 import {deleteFolder} from './editFolderShared';
+import noop from '@helpers/noop';
+import {wrapAsyncClickHandler} from '@helpers/wrapAsyncClickHandler';
 import {useSuperTab} from '@components/solidJsTabs/superTabProvider';
 import {usePromiseCollector} from '@components/solidJsTabs/promiseCollector';
 import {useHotReloadGuard} from '@lib/solidjs/hotReloadGuard';
@@ -217,8 +219,9 @@ const EditFolder: Component = () => {
     });
   };
 
-  const setFilter = (_filter: MyDialogFilter, firstTime: boolean) => {
-    if(firstTime) {
+  // * `saved`: the folder as it is saved - the edits are told from it, and made to a copy of it
+  const setFilter = (_filter: MyDialogFilter, firstTime: boolean, saved = firstTime) => {
+    if(saved) {
       originalFilter = _filter;
       filter = copy(_filter);
     } else {
@@ -258,8 +261,10 @@ const EditFolder: Component = () => {
     }
   };
 
+  // * the folder as it is saved now: a save of this screen's, or a change made elsewhere (a link made turns it into a
+  // * shared one)
   const updateFilter = (_filter: DialogFilter.dialogFilterChatlist | DialogFilter.dialogFilter) => {
-    setFilter(_filter, false);
+    setFilter(_filter, false, true);
   };
 
   (tab as any)._onOpenAfterTimeout = () => {
@@ -284,22 +289,14 @@ const EditFolder: Component = () => {
   showMoreClicked = {};
 
   const confirmBtn = ButtonIcon('check btn-confirm hide blue', {ariaLabel: 'Save'});
-  let deleting = false;
   const deleteFolderButton: ButtonMenuItemOptions = {
     icon: 'delete',
     className: 'danger',
     text: 'FilterMenuDelete',
-    onClick: () => {
-      if(deleting) {
-        return;
-      }
-
-      deleteFolder(filter.id).then(() => {
-        tab.close();
-      }).finally(() => {
-        deleting = false;
-      });
-    }
+    // * one deletion at a time; the screen stays when it is called off
+    onClick: wrapAsyncClickHandler(() => deleteFolder(filter.id).then(() => {
+      tab.slider.closeTabIfOpen(tab);
+    }, noop))
   };
   const menuBtn = ButtonMenuToggle({
     listenerSetter: tab.listenerSetter,
@@ -498,7 +495,7 @@ const EditFolder: Component = () => {
 
     return promise.then((dialogFilter) => {
       if(closeAfter) {
-        tab.close();
+        tab.slider.closeTabIfOpen(tab);
       }
 
       return dialogFilter;
@@ -701,7 +698,6 @@ const EditFolder: Component = () => {
           const f = await result as DialogFilter.dialogFilter;
           updateFilter(f);
           type = 'edit';
-          originalFilter = f;
           editCheckForChange();
         } catch(err) {
           toggle();
@@ -732,12 +728,14 @@ const EditFolder: Component = () => {
       }, {listenerSetter: tab.listenerSetter});
 
       const openChatlistInvite = (chatlistInvite?: ExportedChatlistInvite) => {
-        const row = invitesMap.get(chatlistInvite?.url);
         const sharedTab = tab.slider.createTab(hotReloadGuard.tabs.AppSharedFolderTab);
         sharedTab.eventListener.addEventListener('delete', () => {
           onLinkDeletion(chatlistInvite);
         });
         sharedTab.eventListener.addEventListener('edit', (chatlistInvite) => {
+          // * found when the edit comes: a link just made gets its row only once its tab is open
+          const row = invitesMap.get(chatlistInvite.url);
+          if(!row) return;
           map.set(row.container, chatlistInvite);
           updateLink(row, chatlistInvite);
         });

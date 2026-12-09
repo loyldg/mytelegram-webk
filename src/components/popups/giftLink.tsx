@@ -1,9 +1,9 @@
 import PopupElement, {createPopup} from '@components/popups/indexTsx';
 import {PaymentsCheckedGiftCode} from '@layer';
-import renderImageFromUrl from '@helpers/dom/renderImageFromUrl';
+import Star3D from '@components/star3D';
 import {LangPackKey, i18n} from '@lib/langPack';
 import {InviteLink} from '@components/sidebarLeft/tabs/inviteLink';
-import {createSignal, JSX, onCleanup, onMount} from 'solid-js';
+import {createSignal, JSX, onCleanup} from 'solid-js';
 import {formatDaysDuration, formatFullSentTime} from '@helpers/date';
 import getPeerId from '@appManagers/utils/peers/getPeerId';
 import {ChatSetPeerOptions} from '@lib/appImManager';
@@ -13,6 +13,7 @@ import shareUrlToPeers from '@components/popups/shareUrl';
 import {simulateClickEvent} from '@helpers/dom/clickEvent';
 import toggleDisability from '@helpers/dom/toggleDisability';
 import {toastNew} from '@components/toast';
+import toastError from '@components/toastError';
 import shouldDisplayGiftCodeAsGift from '@helpers/shouldDisplayGiftCodeAsGift';
 import confirmationPopup from '@components/confirmationPopup';
 import anchorCallback from '@helpers/dom/anchorCallback';
@@ -24,6 +25,7 @@ import ListenerSetter from '@helpers/listenerSetter';
 import {getMiddleware} from '@helpers/middleware';
 import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import {getManagersSession, isSessionLeaving} from '@lib/accounts/getCurrentAccount';
 
 const ANIMATION_GROUP = 'STICKERS-POPUP';
 
@@ -37,13 +39,14 @@ export function shareGiftLink(url: string, openAfter?: boolean) {
 }
 
 export async function applyGiftCode(slug: string, button: HTMLElement, hide: () => void) {
+  const managers = bindManagersToSession(rootScope.managers);
   const toggle = toggleDisability(button, true);
   try {
-    await rootScope.managers.appPaymentsManager.applyGiftCode(slug);
+    await managers.appPaymentsManager.applyGiftCode(slug);
     hide();
     toastNew({langPackKey: 'GiftLink.UseSuccess'});
   } catch(err) {
-    if((err as ApiError).type.includes('PREMIUM_SUB_ACTIVE_UNTIL_')) {
+    if((err as ApiError).type?.includes('PREMIUM_SUB_ACTIVE_UNTIL_')) {
       hide();
       const timestamp = +(err as ApiError).type.split('_').pop();
       const button: Parameters<typeof confirmationPopup>[0]['button'] = {
@@ -63,9 +66,12 @@ export async function applyGiftCode(slug: string, button: HTMLElement, hide: () 
         ],
         button
       });
+      console.error('giftcode error', err);
+    } else if(!isSessionLeaving(getManagersSession(managers))) {
+      // * a refusal that comes once the tab is on its way to another account would stand over that one
+      toastError(err as ApiError, 'giftcode error');
     }
 
-    console.error('giftcode error', err);
     toggle();
   }
 }
@@ -183,13 +189,12 @@ export default async function showGiftLinkPopup(
       });
     });
 
-    let img: HTMLImageElement;
     let confirmButton: HTMLButtonElement;
 
     const wrapper = (
       <div class="popup-gift-link-wrapper">
         <MediaHeader marginTop marginBottom>
-          <MediaHeader.Sticker size={120} element={<img alt="" ref={img} />} />
+          <MediaHeader.Sticker size={126} element={<Star3D kind="premium" size={120} />} />
           <MediaHeader.Title size={20}>{i18n(titleLangKey)}</MediaHeader.Title>
           <MediaHeader.Subtitle>
             {
@@ -216,11 +221,6 @@ export default async function showGiftLinkPopup(
         )}
       </div>
     );
-
-    // after mount: `decode()` on an image still being moved into the tree rejects as "broken"
-    onMount(() => {
-      renderImageFromUrl(img, `assets/img/premium-star${window.devicePixelRatio > 1 ? '@2x' : ''}.png`);
-    });
 
     return (
       <PopupElement

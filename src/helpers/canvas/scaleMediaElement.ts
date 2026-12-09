@@ -1,6 +1,7 @@
 import type {MediaSize} from '@helpers/mediaSize';
 import IS_IMAGE_BITMAP_SUPPORTED from '@environment/imageBitmapSupport';
 import canvasToBlob from '@helpers/canvas/canvasToBlob';
+import fillUnderJpeg from '@helpers/canvas/fillUnderJpeg';
 
 export default async function scaleMediaElement<T extends {
   media: CanvasImageSource,
@@ -8,6 +9,8 @@ export default async function scaleMediaElement<T extends {
   boxSize?: MediaSize,
   quality?: number,
   mimeType?: 'image/jpeg' | 'image/png',
+  // * put the picture on white before encoding it as JPEG, which has no alpha (transparent pixels turn black)
+  opaque?: boolean,
   size?: MediaSize,
   // * the part of `media` to draw, in its natural pixels; the whole of it when omitted
   crop?: {x: number, y: number, width: number, height: number},
@@ -19,6 +22,11 @@ export default async function scaleMediaElement<T extends {
   canvas.width = size.width * dpr;
   canvas.height = size.height * dpr;
   const ctx = canvas.getContext('2d');
+
+  const mimeType = options.mimeType ?? 'image/jpeg';
+  if(options.opaque) {
+    fillUnderJpeg(ctx, mimeType, canvas.width, canvas.height);
+  }
 
   const {crop} = options;
   if(crop) {
@@ -32,7 +40,6 @@ export default async function scaleMediaElement<T extends {
     ctx.drawImage(options.media, 0, 0, canvas.width, canvas.height);
   }
 
-  const mimeType = options.mimeType ?? 'image/jpeg';
   const quality = options.quality ?? 1;
   if(options.toDataURL) {
     const url = canvas.toDataURL(mimeType, quality);

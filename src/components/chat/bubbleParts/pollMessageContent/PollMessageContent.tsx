@@ -3,6 +3,7 @@ import {AppMediaViewerStaticTargetType} from '@components/mediaViewer/static';
 import {ButtonIconTsx} from '@components/buttonIconTsx';
 import InputField from '@components/inputField';
 import type LazyLoadQueue from '@components/lazyLoadQueue';
+import type ChatSelection from '@components/chat/selection';
 import {useCreatePollLimits} from '@components/popups/createPoll/useCreatePollLimits';
 import {RemainingTime} from '@components/remainingTime';
 import ripple from '@components/ripple';
@@ -10,6 +11,7 @@ import Space from '@components/space';
 import {toastNew} from '@components/toast';
 import PhotoTsx from '@components/wrappers/photoTsx';
 import VideoTsx from '@components/wrappers/videoTsx';
+import Modes from '@config/modes';
 import placeCaretAtEnd from '@helpers/dom/placeCaretAtEnd';
 import SuperIntersectionObserver from '@helpers/dom/superIntersectionObserver';
 import {keepMe} from '@helpers/keepMe';
@@ -20,7 +22,7 @@ import {I18nTsx} from '@helpers/solid/i18n';
 import {subscribeOn} from '@helpers/solid/subscribeOn';
 import {wrapAsyncClickHandler} from '@helpers/wrapAsyncClickHandler';
 import type {ChatAutoDownloadSettings} from '@hooks/useAutoDownloadSettings';
-import {Chat, Document, Message, MessageMedia, Photo, Poll, PollResults} from '@layer';
+import {Chat, Document, Message, MessageMedia, Photo, Poll, PollAnswer, PollResults} from '@layer';
 import {ChatRights} from '@lib/appManagers/appChatsManager';
 import {PollUploadingFileNames} from '@lib/appManagers/appPollsManager';
 import {
@@ -38,10 +40,12 @@ import {sliceTextWithEntities} from '@lib/richTextProcessor/sliceTextWithEntitie
 import {useHotReloadGuard} from '@lib/solidjs/hotReloadGuard';
 import {useAppConfig} from '@stores/appState';
 import {usePeer} from '@stores/peers';
-import {batch, createEffect, createMemo, createSelector, createSignal, For, Match, onCleanup, Show, Switch, untrack} from 'solid-js';
+import {batch, createComputed, createEffect, createMemo, createSelector, createSignal, createUniqueId, For, Match, on, onCleanup, Show, Switch, untrack} from 'solid-js';
+import compareUint8Arrays from '@helpers/bytes/compareUint8Arrays';
 import {createStore, reconcile, unwrap} from 'solid-js/store';
 import {Transition, TransitionGroup} from 'solid-transition-group';
 import {AddOption} from './AddOption';
+import {getAnswers, moveFocusBetweenAnswers} from './answerFocus';
 import {PollMessageContentPropsContext} from './context';
 import {AutoStartedConfetti, AvatarGroup, Explanation, GeoPreview, PollType, PollVotes} from './parts';
 import {PollOption} from './PollOption';
@@ -77,6 +81,7 @@ export type PollMessageContentProps = {
   loadPromises: Promise<any>[];
   controls: Partial<PollMessageContentControls>;
   uploadingFileNames?: PollUploadingFileNames;
+  selection?: ChatSelection;
 };
 
 export type PollMessageContentControls = {
@@ -108,10 +113,12 @@ export const PollMessageContent =
     const {rootScope, AppMediaViewerStatic, appSidebarRight, AppPollResultsTab, TranslatableMessageTsx, DocumentTsx} = useHotReloadGuard();
     const {maxOptionLength} = useCreatePollLimits();
     const middleware = createMiddleware().get();
+    const questionId = createUniqueId();
 
     // ----- Local state -----
     const [explanationToggled, setExplanationToggled] = createSignal(false);
-    const [chosenIndexes, setChosenIndexes] = createSignal<number[]>([]);
+    // * the answers ticked and not yet voted for, by what they are: an answer deleted above one moves it up the list
+    const [chosenOptions, setChosenOptions] = createSignal<Uint8Array[]>([]);
     const [canFooterBeClickable, setCanFooterBeClickable] = createSignal(false);
     const [isAddingNewOptionActive, setIsAddingNewOptionActive] = createSignal(false);
     const [newOption, setNewOption] = createStore<NewOptionValues>({
@@ -123,8 +130,10 @@ export const PollMessageContent =
     const [highlightedIndexes, setHighlightedIndexes] = createSignal<number[]>([]);
     const [slowHighlightedIndexes, setSlowHighlightedIndexes] = createSignal<number[]>([]);
     const [serverVoteRestriction, setServerVoteRestriction] = createSignal<PollVoteRestrictionState>();
+    // * a radio group is one tab stop: the answer focused last, the first one before that (or once it is deleted)
+    const [focusedOption, setFocusedOption] = createSignal<PollAnswer.pollAnswer>();
 
-    let inputField: InputField;
+    let inputField: InputField, answersElement: HTMLDivElement, footerElement: HTMLDivElement;
     let voteRestrictionExpiryTimeout: number;
     const elementByIndexMap = new Map<number, HTMLElement>();
 
@@ -202,10 +211,20 @@ export const PollMessageContent =
     });
 
     // ----- Poll options store & derived props -----
-    const [pollOptions] = usePollOptionsStore({
+    const [pollOptions, , findOptionIndex] = usePollOptionsStore({
       props,
       userId: rootScope.myId
     });
+
+    // * an answer that leaves the poll takes its tick with it for good: another one given its bytes later is not ticked
+    createComputed(() => {
+      pollOptions.forEach((answer) => answer.option);
+      setChosenOptions((prev) => {
+        const next = prev.filter((option) => untrack(() => findOptionIndex(option)) !== -1);
+        return next.length === prev.length ? prev : next;
+      });
+    });
+    const chosenIndexes = createMemo(() => chosenOptions().map(findOptionIndex).filter((index) => index !== -1));
 
     const {
       question,
@@ -263,7 +282,7 @@ export const PollMessageContent =
 
     // ----- Mutations -----
     const resetInteractiveState = () => batch(() => {
-      setChosenIndexes([]);
+      setChosenOptions([]);
       setIsAddingNewOptionActive(false);
       setNewOption(reconcile({text: '', entities: []}));
       inputField?.setValueSilently('');
@@ -291,7 +310,32 @@ export const PollMessageContent =
     });
 
     // Make the footer unclickable immediately when there are pending requests
-    const isFooterClickable = createMemo(() => canFooterBeClickable() && !sendVoteMutation.isPending() && !addOptionMutation.isPending() && newOption.attachment?.type !== 'pending');
+    const isFooterPending = createMemo(() => sendVoteMutation.isPending() || addOptionMutation.isPending() || newOption.attachment?.type === 'pending');
+    const isFooterClickable = createMemo(() => canFooterBeClickable() && !isFooterPending());
+    const optionTabStop = createMemo(() => {
+      const option = focusedOption();
+      return option && pollOptions.includes(option) ? option : pollOptions[0];
+    });
+
+    // * the footer stops being a button while it holds the focus (the vote has gone, the option is added): the focus
+    // * goes to the answers, or the next Enter, an auto-repeated one too, would reach the composer and send its draft
+    createEffect(on(willFooterBeClickable, (clickable) => {
+      if(clickable || !Modes.a11y || !footerElement.matches(':focus')) return;
+      const answers = getAnswers(answersElement);
+      (answers.find((answer) => answer.getAttribute('aria-checked') === 'true') ||
+        answers.find((answer) => answer.getAttribute('tabindex') === '0') ||
+        answers[0])?.focus();
+    }, {defer: true}));
+
+    // * messages being selected: the poll takes no keys, as the bubble takes the pointer's presses from it - the click
+    // * a key gives an answer or the footer would vote instead of selecting (only the a11y layer has such keys)
+    const selection = props.selection;
+    if(selection && Modes.a11y) {
+      const onSelecting = (selecting: boolean) => props.element.inert = selecting;
+      onSelecting(selection.isSelecting);
+      selection.addEventListener('toggle', onSelecting);
+      onCleanup(() => selection.removeEventListener('toggle', onSelecting));
+    }
 
     // ----- Media viewer payload -----
     const mediaViewerPayload = createMemo(() => {
@@ -325,7 +369,13 @@ export const PollMessageContent =
     });
 
     // ----- Event handlers -----
-    const handleToggle = (index: number) => {
+    // * by the answer, not its place: the row of a deleted answer stays while it fades out, over the place another took
+    const handleToggle = (option: Uint8Array) => {
+      const index = findOptionIndex(option);
+      if(index === -1) {
+        return;
+      }
+
       const restriction = activeVoteRestriction();
       if(restriction) {
         showVoteRestriction(restriction);
@@ -337,11 +387,11 @@ export const PollMessageContent =
         return;
       }
 
-      setChosenIndexes(prev => {
-        if(prev.includes(index)) {
-          return prev.filter(i => i !== index);
+      setChosenOptions((prev) => {
+        if(prev.some((chosen) => compareUint8Arrays(chosen, option))) {
+          return prev.filter((chosen) => !compareUint8Arrays(chosen, option));
         } else {
-          return [...prev, index];
+          return [...prev, option];
         }
       });
     };
@@ -374,12 +424,15 @@ export const PollMessageContent =
     const openViewResults = () => {
       if(!appSidebarRight.isTabExists(AppPollResultsTab)) {
         appSidebarRight.createTab(AppPollResultsTab).open(getOverridenMessage());
-      } else {
-        appSidebarRight.toggleSidebar(true);
       }
+
+      // * the column shows at once, whatever the tab's own load does
+      appSidebarRight.reveal();
     };
 
     const onFooterClick = wrapAsyncClickHandler(async() => {
+      // * by what the footer is now: its look follows only after the fade
+      if(!willFooterBeClickable() || isFooterPending()) return;
       if(canShowViewResults()) openViewResults();
       else if(hasSelectedSomething()) await sendVoteMutation.mutateAsync(chosenIndexes());
       else if(hasTypedNewOption()) await wrappedAddOption();
@@ -517,7 +570,7 @@ export const PollMessageContent =
         </Show>
         <div class={styles.header}>
           <div class={styles.headerTitleContainer}>
-            <div class={styles.headerTitle}>
+            <div class={styles.headerTitle} id={questionId}>
               <TranslatableMessageTsx
                 peerId={props.peerId}
                 textWithEntities={unwrap(question())}
@@ -552,38 +605,43 @@ export const PollMessageContent =
           />
         </Show>
 
-        <TransitionGroup name='fade-2' moveClass='t-move'>
-          <For each={pollOptions}>
-            {(option, index) => {
-              const initialIdx = createMemo(() => initialIdxFromShuffledIdx(index()));
+        <div ref={answersElement} role={allowMultipleAnswers() ? 'group' : 'radiogroup'} aria-labelledby={questionId} onKeyDown={moveFocusBetweenAnswers}>
+          <TransitionGroup name='fade-2' moveClass='t-move'>
+            <For each={pollOptions}>
+              {(option, index) => {
+                const initialIdx = createMemo(() => initialIdxFromShuffledIdx(index()));
 
-              return (
-                <PollOption
-                  text={option.text}
-                  withMedia={hasMediaInOptions()}
-                  photo={getPhotoForOption(initialIdx())}
-                  video={getVideoForOption(initialIdx())}
-                  sticker={getStickerForOption(initialIdx())}
-                  geo={getGeoForOption(initialIdx())}
-                  webPage={getWebPageForOption(initialIdx())}
-                  allowMultipleAnswers={allowMultipleAnswers()}
-                  hasCorrectAnswer={hasCorrectAnswer()}
-                  checked={isChecked(index())}
-                  onToggle={() => handleToggle(index())}
-                  pollViewerPayload={[mediaViewerPayload().indexes.options.get(initialIdx()), elementByIndexMap]}
-                  initialIdx={initialIdx()}
-                  result={getResultForOption(initialIdx())}
-                  voteRestricted={!!activeVoteRestriction()}
-                  isPendingVote={delayedSendVotePending()}
-                  hideResults={hideResults()}
-                  highlighted={highlightedIndexes().includes(initialIdx())}
-                  slowHighlighted={slowHighlightedIndexes().includes(initialIdx())}
-                  uploadingFileName={props.uploadingFileNames?.answers?.[initialIdx()]}
-                />
-              );
-            }}
-          </For>
-        </TransitionGroup>
+                return (
+                  <PollOption
+                    text={option.text}
+                    withMedia={hasMediaInOptions()}
+                    photo={getPhotoForOption(initialIdx())}
+                    video={getVideoForOption(initialIdx())}
+                    sticker={getStickerForOption(initialIdx())}
+                    geo={getGeoForOption(initialIdx())}
+                    webPage={getWebPageForOption(initialIdx())}
+                    allowMultipleAnswers={allowMultipleAnswers()}
+                    hasCorrectAnswer={hasCorrectAnswer()}
+                    checked={isChecked(index())}
+                    tabStop={allowMultipleAnswers() || option === optionTabStop()}
+                    onToggle={() => handleToggle(option.option)}
+                    onFocus={() => setFocusedOption(option)}
+                    pollViewerPayload={[mediaViewerPayload().indexes.options.get(initialIdx()), elementByIndexMap]}
+                    initialIdx={initialIdx()}
+                    result={getResultForOption(initialIdx())}
+                    voteRestricted={!!activeVoteRestriction()}
+                    isPendingVote={delayedSendVotePending()}
+                    votePending={sendVoteMutation.isPending()}
+                    hideResults={hideResults()}
+                    highlighted={highlightedIndexes().includes(initialIdx())}
+                    slowHighlighted={slowHighlightedIndexes().includes(initialIdx())}
+                    uploadingFileName={props.uploadingFileNames?.answers?.[initialIdx()]}
+                  />
+                );
+              }}
+            </For>
+          </TransitionGroup>
+        </div>
 
         <Show when={canShowAddOption()}>
           <div style={{overflow: 'hidden'}}>
@@ -603,7 +661,12 @@ export const PollMessageContent =
         <Space amount='0.25rem' />
         <div class={styles.footer}>
           <div
+            ref={footerElement}
             class={styles.footerButton}
+            role={willFooterBeClickable() ? 'button' : undefined}
+            // * -1 while it is not a button: it keeps the focus it holds until the focus is moved on
+            tabIndex={Modes.a11y ? (willFooterBeClickable() ? 0 : -1) : undefined}
+            aria-disabled={willFooterBeClickable() ? isFooterPending() : undefined}
             classList={{
               [styles.clickable]: isFooterClickable(),
               [styles.outgoing]: props.isOutgoing

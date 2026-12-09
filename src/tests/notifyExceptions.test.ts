@@ -3,6 +3,7 @@ import {AppProfileManager} from '@appManagers/appProfileManager';
 import {AppMessagesManager} from '@appManagers/appMessagesManager';
 import ApiManagerMethods from '@appManagers/apiManagerMethods';
 import {createDialogsStorage, makeDialog} from '@/tests/helpers/dialogsStorage';
+import outputPeer from '@/tests/helpers/outputPeer';
 import {PeerNotifySettings, ReactionsNotifySettings} from '@layer';
 import '@helpers/peerIdPolyfill';
 
@@ -13,10 +14,6 @@ const deletedPeerId = (101 as UserId).toPeerId(false);
 const groupPeerId = (200 as ChatId).toPeerId(true);
 // * a chat with comment threads, no forum
 const discussionPeerId = (201 as ChatId).toPeerId(true);
-
-const outputPeer = (peerId: PeerId) => peerId.isUser() ?
-  {_: 'peerUser', user_id: peerId.toUserId()} as const :
-  {_: 'peerChat', chat_id: peerId.toChatId()} as const;
 
 const inputNotifyPeer = (peerId: PeerId) => ({_: 'inputNotifyPeer', peer: {_: 'inputPeerMock', peerId}}) as any;
 // * every answer already given handed over
@@ -475,7 +472,7 @@ describe('an answer older than a change made here', () => {
       appUsersManager: {getUserInput: (userId: UserId) => ({_: 'inputUserMock', userId})},
       appPeersManager: {saveApiPeers: vi.fn()},
       appNotificationsManager: manager,
-      appThemesManager: {saveWallPaper: (wallpaper: any) => wallpaper},
+      appThemesManager: {saveWallPaper: (wallpaper: any) => wallpaper, saveChatTheme: (theme: any) => theme},
       appBusinessManager: {saveBusinessIntro: (userId: UserId, intro: any) => intro},
       appSavedMusicManager: {applyTopSavedMusic: vi.fn()},
       appWalletManager: {saveWalletAddress: vi.fn()},
@@ -612,5 +609,90 @@ describe('chat sound', () => {
       settings: expect.objectContaining({sound: {_: 'notificationSoundNone'}})
     });
     expect(manager.isPeerLocalSoundOff(thread)).toBe(true);
+  });
+});
+
+describe('a failed request of the settings', () => {
+  // * the first ask of each method fails, the next ones are answered
+  const failFirst = (answers: Record<string, any>) => {
+    const failed = new Set<string>();
+    return (method: string) => {
+      if(!failed.has(method)) {
+        failed.add(method);
+        return Promise.reject(new Error('NETWORK'));
+      }
+
+      return answers[method] ?? {_: 'peerNotifySettings'};
+    };
+  };
+
+  test('of a chat is not kept as its settings: asked for again, it is asked anew', async() => {
+    const {manager, invokeApi} = createManager({invokeApi: failFirst({'account.getNotifySettings': {_: 'peerNotifySettings', mute_until: 5}})});
+    const peer = inputNotifyPeer(userPeerId);
+
+    await expect(manager.getNotifySettings(peer)).rejects.toThrow('NETWORK');
+    await tick();
+    await expect(manager.getNotifySettings(peer)).resolves.toMatchObject({mute_until: 5});
+    expect(invokeApi.mock.calls.filter(([method]) => method === 'account.getNotifySettings')).toHaveLength(2);
+  });
+
+  test('of a chat that the server asked to wait out is not asked again before the wait is over', async() => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const {manager} = createManager({invokeApi: () => {
+        if(++calls === 1) return Promise.reject({type: 'FLOOD_WAIT_90'});
+        return {_: 'peerNotifySettings', mute_until: 5};
+      }});
+      const peer = inputNotifyPeer(userPeerId);
+
+      await expect(manager.getNotifySettings(peer)).rejects.toMatchObject({type: 'FLOOD_WAIT_90'});
+      await vi.advanceTimersByTimeAsync(60000);
+      await expect(manager.getNotifySettings(peer)).rejects.toMatchObject({type: 'FLOOD_WAIT_90'});
+      expect(calls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(31000);
+      await expect(manager.getNotifySettings(peer)).resolves.toMatchObject({mute_until: 5});
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('of the chat types is dropped at once, the flood wait stays with the chat\'s own request', async() => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const {manager} = createManager({invokeApi: () => ++calls <= 3 ? Promise.reject({type: 'FLOOD_WAIT_90'}) : {_: 'peerNotifySettings'}});
+
+      await expect(manager.getNotifyPeerTypeSettings()).rejects.toMatchObject({type: 'FLOOD_WAIT_90'});
+      expect((manager as any).getNotifyPeerTypePromise).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('of the chat types is asked anew', async() => {
+    const {manager} = createManager({invokeApi: failFirst({})});
+
+    await expect(manager.getNotifyPeerTypeSettings()).rejects.toThrow('NETWORK');
+    await tick();
+    await expect(manager.getNotifyPeerTypeSettings()).resolves.toHaveLength(3);
+  });
+
+  test('of the sign-up notification is asked anew', async() => {
+    const {manager} = createManager({invokeApi: failFirst({'account.getContactSignUpNotification': false})});
+
+    await expect(manager.getContactSignUpNotification()).rejects.toThrow('NETWORK');
+    await tick();
+    await expect(manager.getContactSignUpNotification()).resolves.toBe(true);
+  });
+
+  test('of the reactions settings is asked anew', async() => {
+    const {manager} = createManager({invokeApi: failFirst({'account.getReactionsNotifySettings': {_: 'reactionsNotifySettings'}})});
+
+    await expect(manager.getReactionsNotifySettings() as Promise<any>).rejects.toThrow('NETWORK');
+    await tick();
+    await expect(manager.getReactionsNotifySettings() as Promise<any>).resolves.toEqual({_: 'reactionsNotifySettings'});
   });
 });

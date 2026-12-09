@@ -102,13 +102,9 @@ vi.mock('@components/wallet/tonConnect/parts', () => ({
     return null;
   }
 }));
-vi.mock('@lib/langPack', () => ({
+vi.mock('@lib/langPack', async() => ({
   default: {format: (key: string) => key},
-  i18n: (key: string) => {
-    const element = document.createElement('span');
-    element.textContent = key;
-    return element;
-  }
+  i18n: (await import('@/tests/helpers/domMocks')).textSpan
 }));
 vi.mock('@components/mediaHeader', () => {
   const MediaHeader = (props: any) => <div>{props.children}</div>;
@@ -222,7 +218,7 @@ function serveRequest(msgId: number, expires: number) {
 }
 
 const lookedUp = () => fake.lib.findTonConnectRequest.mock.calls.map(([lookup]) => lookup.msgId);
-const signButton = () => document.querySelector<HTMLButtonElement>('button[data-lang-key="Wallet.Sign.Sign"]');
+const signButton = () => document.querySelector<HTMLButtonElement>('button[data-lang-key="WalletSign"]');
 const arrive = (msgId: number, expires: number) => controller.queueTonConnectRequest({sessionId: '77', msgId, expires, accepted: false, declined: false});
 
 beforeEach(() => {
@@ -262,7 +258,7 @@ describe('TON Connect request sheet', () => {
     await tick();
     expect(fake.lib.answerTonConnectRequest).toHaveBeenCalledTimes(1);
     // * the decline waits too: one answer at a time
-    expect(document.querySelector<HTMLButtonElement>('button[data-lang-key="Wallet.Request.Decline"]').disabled).toBe(true);
+    expect(document.querySelector<HTMLButtonElement>('button[data-lang-key="WalletDecline"]').disabled).toBe(true);
 
     // * another request arrives and the time runs out while the answer goes
     await arrive(4, fake.NOW + 300);

@@ -118,6 +118,9 @@ const HTTP_POLLING_NEEDED_FOR_FILES = true;
 const CHECK_CONNECTION_MAX_PERIOD = TEST_HTTP_DROPPING_REQUESTS ? 0 : 15;
 
 const DRAIN_TIMEOUT = 10000;
+// * `cleanupSent` goes through all that waits for an answer: done with every
+// * message sent, it would cost the square of what is in flight
+const CLEANUP_SENT_PERIOD = 1000;
 const delays: {
   [k in 'client' | 'file']: {
     disconnectDelayMin: number,
@@ -221,6 +224,7 @@ export default class MTPNetworker {
   public isOnline = false;
   private status: ConnectionStatus = ConnectionStatus.Closed;
   private lastResponseTime = 0;
+  private lastCleanupSentTime = 0;
 
   private debug = Modes.debug;
 
@@ -255,6 +259,8 @@ export default class MTPNetworker {
   private updatesProcessor?: (obj: any) => void;
   private onConnectionStatus?: (status: ConnectionStatusChange) => void;
   private onServerSalt?: (serverSalt: Uint8Array) => void;
+  // * the server does not know the key this networker talks over, and it is not a temporary one
+  private onAuthKeyNotFound?: () => void;
 
   constructor(options: {
     timeManager: TimeManager,
@@ -272,7 +278,8 @@ export default class MTPNetworker {
     isForcedStopped?: MTPNetworker['isForcedStopped'],
     updatesProcessor?: MTPNetworker['updatesProcessor'],
     onConnectionStatus?: MTPNetworker['onConnectionStatus'],
-    onServerSalt?: MTPNetworker['onServerSalt']
+    onServerSalt?: MTPNetworker['onServerSalt'],
+    onAuthKeyNotFound?: MTPNetworker['onAuthKeyNotFound']
   }) {
     safeAssign(this, options);
     this.tempAuthKeys?.attach(this);
@@ -1005,8 +1012,8 @@ export default class MTPNetworker {
    * else, so whoever sent it settles it - a long poll left pending keeps
    * `sendLongPoll` from ever sending another one.
    *
-   * ! by the message and not by its id: `cleanupSent` takes an http_wait out
-   * ! of `sentMessages` as soon as it goes out, and an id no longer leads to it
+   * ! by the message and not by its id: an http_wait is taken out of
+   * ! `sentMessages` as soon as it goes out, and an id no longer leads to it
    */
   private settleNoResponseMessages(noResponseMessages: MTMessage[], shouldResolve: boolean) {
     if(!import.meta.env.VITE_MTPROTO_HAS_HTTP) {
@@ -1341,7 +1348,19 @@ export default class MTPNetworker {
     // * has been taken off its connection meanwhile) is sent again on reconnect
     promise.catch(noop);
 
-    this.cleanupSent();
+    // * what needs no answer is forgotten as soon as it goes out, and so is a
+    // * container of nothing else; a container of requests waits for their answers
+    for(const message of messages) {
+      this.cleanupSentMessage(message.msg_id);
+    }
+
+    if(outMessage.container) {
+      this.cleanupSentMessage(outMessage.msg_id);
+    }
+
+    if((Date.now() - this.lastCleanupSentTime) >= CLEANUP_SENT_PERIOD) {
+      this.cleanupSent();
+    }
 
     if(lengthOverflow) {
       log('scheduling next request because of overflow');
@@ -1592,7 +1611,11 @@ export default class MTPNetworker {
 
     // * the server does not know the key: a temporary one has expired or been
     // * dropped, and a new one takes its place
-    this.tempAuthKeys?.invalidate(this.authKey);
+    if(this.tempAuthKeys) {
+      this.tempAuthKeys.invalidate(this.authKey);
+    } else {
+      this.onAuthKeyNotFound?.();
+    }
   }
 
   public async parseResponse(responseBuffer: Uint8Array) {
@@ -1712,7 +1735,15 @@ export default class MTPNetworker {
           }
 
           // deserializer.setMtproto(false);
-          result.result = deserializer.fetchObject(type, field + '[result]');
+          try {
+            result.result = deserializer.fetchObject(type, field + '[result]');
+          } catch(err) {
+            // * a result this client cannot read (one nested deeper than the stack goes, say) reads the
+            // * same way every time: its request fails, rather than waiting for good and being sent
+            // * again on every reconnect
+            this.log.error('can\'t parse result', type, err);
+            result.result = {_: 'rpc_error', error_code: 400, error_message: 'NETWORK_RESULT_UNREADABLE'};
+          }
           // deserializer.setMtproto(true);
           // this.log('override rpc_result', sentMessage, type, result);
         }
@@ -1855,26 +1886,10 @@ export default class MTPNetworker {
     const log = this.log.bindPrefix('cleanupSent', this.debug ? LogTypes.Log : LogTypes.None);
     let notEmpty = false;
     const sentMessages = this.sentMessages;
+    this.lastCleanupSentTime = Date.now();
     log.group('start');
     Object.keys(sentMessages).forEach((msgId) => {
-      const message = sentMessages[msgId];
-
-      // log('clean iter', msgId, message);
-      if(message.canCleanup && this.pendingMessages[msgId] === undefined) {
-        log('clean canCleanup', msgId);
-        delete sentMessages[msgId];
-      } else if(message.container) {
-        for(const innerMsgId of message.inner) {
-          if(sentMessages[innerMsgId]) {
-            log(`clean failed, found item=${innerMsgId} in container=${msgId}`);
-            notEmpty = true;
-            return;
-          }
-        }
-
-        log('clean container', msgId);
-        delete sentMessages[msgId];
-      } else {
+      if(this.cleanupSentMessage(msgId)) {
         log('clean failed', msgId);
         notEmpty = true;
       }
@@ -1883,6 +1898,36 @@ export default class MTPNetworker {
     log('end', notEmpty);
     log.groupEnd();
     return !notEmpty;
+  }
+
+  /**
+   * Forgets a sent message that needs no answer and is not waiting to go again,
+   * and a container none of whose messages is still kept
+   *
+   * @returns whether it is kept
+   */
+  private cleanupSentMessage(msgId: MTLong) {
+    const sentMessages = this.sentMessages;
+    const message = sentMessages[msgId];
+    if(!message) {
+      return false;
+    }
+
+    if(message.canCleanup && this.pendingMessages[msgId] === undefined) {
+      delete sentMessages[msgId];
+      return false;
+    }
+
+    if(message.container) {
+      if(message.inner.some((innerMsgId) => sentMessages[innerMsgId])) {
+        return true;
+      }
+
+      delete sentMessages[msgId];
+      return false;
+    }
+
+    return true;
   }
 
   private processMessageAck(messageId: Long) {
@@ -2117,6 +2162,13 @@ export default class MTPNetworker {
         log('got msgs_state_info', sentMessage, message);
         if(sentMessage) {
           delete this.sentMessages[sentMessageId];
+
+          // * a msg_resend_req is done with its state: the answers it waited for are not coming
+          sentMessage.resending?.forEach((answerId) => {
+            if(this.sentResendReq.get(answerId) === sentMessage) {
+              this.sentResendReq.delete(answerId);
+            }
+          });
         }
 
         const arr = [

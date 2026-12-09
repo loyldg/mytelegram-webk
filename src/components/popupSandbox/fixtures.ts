@@ -9,11 +9,14 @@
 import type {
   WalletTransaction,
   AiComposeToneExample,
+  BotInlineResult,
   Chat,
   Dialog,
   Document,
   HelpPremiumPromo,
+  InlineQueryPeerType,
   Message,
+  MessagesPreparedInlineMessage,
   PaymentRequestedInfo,
   PaymentsPaymentForm,
   PaymentsValidatedRequestedInfo,
@@ -30,6 +33,7 @@ import type {
   StarsAmount,
   StarsGiveawayOption,
   User,
+  WallPaper,
   WalletNftItem,
   WebDocument,
   WebPage
@@ -272,6 +276,21 @@ export const webPage: WebPage.webPage = {
   title: 'Telegram Messenger',
   description: 'Fast. Secure. Powerful.'
 };
+
+/** A message a mini app prepared for the user to share, as `messages.getPreparedInlineMessage` returns it */
+export function makePreparedInlineMessage(
+  result: Partial<BotInlineResult.botInlineResult> & Pick<BotInlineResult.botInlineResult, 'send_message'>,
+  peerTypes: InlineQueryPeerType[] = [{_: 'inlineQueryPeerTypePM'}]
+): MessagesPreparedInlineMessage.messagesPreparedInlineMessage {
+  return {
+    _: 'messages.preparedInlineMessage',
+    query_id: '1',
+    result: {_: 'botInlineResult', id: '1', type: 'article', ...result},
+    peer_types: peerTypes,
+    cache_time: 300,
+    users: []
+  };
+}
 
 /**
  * A static-sticker document. Nothing can download it here, so it renders as its placeholder — which
@@ -605,7 +624,7 @@ export const chatStub = {
     setDraft: () => {},
     clearHelper: () => {},
     onMessageSent: () => {},
-    paidMessageInterceptor: {prepareStarsForPayment: () => Promise.resolve({})}
+    paidMessageInterceptor: {prepareStarsForPayment: () => Promise.resolve({}), takeBackPayment: () => {}}
   }
 } as any;
 
@@ -751,6 +770,7 @@ export function walletSandboxManagers(options: {
       appWalletManager: {
         getStatus: () => status,
         getCachedStatus: () => status,
+        getRememberedStatus: () => status,
         getTransactions: () => ({_: 'wallet.transactions', pFlags: {}, balance: status.state?.balance, transactions: list, chats: [] as any[], users: [] as any[]}),
         getTransactionsByIds: (ids: string[]) => ({_: 'wallet.transactions', pFlags: {}, transactions: list.filter((item) => ids.includes(item.id)), chats: [] as any[], users: [] as any[]}),
         getTransactionsByMsgHash: () => ({_: 'wallet.transactions', pFlags: {}, transactions: [] as WalletTransaction[], chats: [] as any[], users: [] as any[]}),
@@ -911,3 +931,26 @@ export const walletSandboxTonConnectSessions = [
   manifest: {_: 'tonConnectManifest' as const, url, name},
   date: WALLET_NOW - index * 86400
 }));
+
+// * colour-only wallpapers: nothing to download, so the sandbox draws them as they are
+const gradientWallPaper = (id: number, colors: number[]): WallPaper.wallPaperNoFile => ({
+  _: 'wallPaperNoFile',
+  id,
+  pFlags: {},
+  settings: {
+    _: 'wallPaperSettings',
+    pFlags: {},
+    background_color: colors[0],
+    second_background_color: colors[1],
+    third_background_color: colors[2],
+    fourth_background_color: colors[3]
+  }
+});
+
+export const gradientWallPapers: WallPaper[] = [
+  gradientWallPaper(101, [0xdbddbb, 0x6ba587, 0xd5d88d, 0x88b884]),
+  gradientWallPaper(102, [0x85d685, 0x67a3f2, 0x8fe1d6, 0xdceb92]),
+  gradientWallPaper(103, [0xffc3b2, 0xe2c0ff, 0xffe7b2, 0xf8cece]),
+  gradientWallPaper(104, [0x4f5bd5, 0x962fbf, 0xdd6cb9, 0xfec496]),
+  gradientWallPaper(105, [0x0a4b7a, 0x2a7898, 0x0d6e93, 0x46a3c4])
+];

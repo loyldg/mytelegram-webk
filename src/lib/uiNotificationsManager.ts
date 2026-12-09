@@ -24,7 +24,7 @@ import rootScope, {BroadcastEvents} from '@lib/rootScope';
 import {getAccountSwitchingTo, getCurrentAccount} from '@lib/accounts/getCurrentAccount';
 import limitSymbols from '@helpers/string/limitSymbols';
 import apiManagerProxy, {NotificationBuildTaskPayload, NotificationBuildStoryTaskPayload, NotificationBuildStoryReactionTaskPayload} from '@lib/apiManagerProxy';
-import commonStateStorage from '@lib/commonStateStorage';
+import {getPendingNotificationsCount, modifyPendingNotifications, NotificationKey} from '@lib/commonStateStorage';
 import type {ActiveAccountNumber} from '@lib/accounts/types';
 import {createProxiedManagersForAccount} from '@lib/getProxiedManagers';
 import type {AppManagers} from '@lib/managers';
@@ -58,6 +58,8 @@ export type NotifyOptions = Partial<{
   noIncrement: boolean;
   /** the chat's sound is off */
   noSound: boolean;
+  /** the message was read while the notification was built: nothing is shown, or what is shown is closed */
+  isCancelled: () => boolean;
 }>;
 
 export type NotificationSettings = StateSettings['notifications'];
@@ -69,11 +71,8 @@ const STORY_REACTION_LOC_KEY = 'REACT_STORY';
 
 // * cancels are fired per message, so batch them into a single storage write
 const CANCEL_FLUSH_TIMEOUT = 100;
-const MAX_PENDING_NOTIFICATIONS = 1000;
 
 type Account = {managers: AppManagers};
-type NotificationKey = BroadcastEvents['notification_cancel'];
-type PendingNotifications = Partial<Record<ActiveAccountNumber, NotificationKey[]>>;
 /** peerId -> the message id everything is read up to */
 type CancelledRanges = Map<PeerId, number>;
 
@@ -117,6 +116,8 @@ export class UiNotificationsManager {
   private stopped: boolean;
 
   private cancelledKeys: Set<NotificationKey>;
+  // * the messages whose notification is being built, unread: a message read meanwhile is dropped from here by `cancel`
+  private buildingKeys = new Set<NotificationKey>();
   private cancelledRanges: Map<ActiveAccountNumber, CancelledRanges>;
   private cancelTimeout: number;
 
@@ -136,19 +137,8 @@ export class UiNotificationsManager {
     return this.appSettings.notifications;
   }
 
-  private async getPendingNotifications(): Promise<PendingNotifications> {
-    return (await commonStateStorage.get('pendingNotifications', false)) || {};
-  }
-
-  public async getNotificationsCountForAllAccounts(): Promise<Partial<Record<ActiveAccountNumber, number>>> {
-    const pending = await this.getPendingNotifications();
-    const count: Partial<Record<ActiveAccountNumber, number>> = {};
-    for(const key in pending) {
-      const accountNumber = +key as ActiveAccountNumber;
-      count[accountNumber] = pending[accountNumber]?.length || 0;
-    }
-
-    return count;
+  public getNotificationsCountForAllAccounts() {
+    return getPendingNotificationsCount();
   }
 
   private async getNotificationsCountForAllAccountsForTitle() {
@@ -169,28 +159,9 @@ export class UiNotificationsManager {
     accountNumber: ActiveAccountNumber,
     modify: (keys: NotificationKey[]) => NotificationKey[]
   ) {
-    // * make it safe to call from multiple tabs
-    await navigator.locks.request('notificationsCount', async() => {
-      const pending = await this.getPendingNotifications();
-      const keys = pending[accountNumber] || [];
-
-      let newKeys = modify(keys);
-      if(newKeys.length > MAX_PENDING_NOTIFICATIONS) {
-        newKeys = newKeys.slice(newKeys.length - MAX_PENDING_NOTIFICATIONS);
-      }
-
-      if(newKeys.length === keys.length && newKeys.every((key, idx) => key === keys[idx])) {
-        return;
-      }
-
-      await commonStateStorage.set({
-        pendingNotifications: {
-          ...pending,
-          [accountNumber]: newKeys
-        }
-      });
+    if(await modifyPendingNotifications(accountNumber, modify)) {
       rootScope.dispatchEvent('notification_count_update');
-    });
+    }
   }
 
   private addPendingNotification(key: NotificationKey, accountNumber: ActiveAccountNumber) {
@@ -305,9 +276,9 @@ export class UiNotificationsManager {
     rootScope.addEventListener('notification_cancel_up_to', (payload) => {
       const {accountNumber, peerId, maxId} = payload;
       const ranges: CancelledRanges = new Map([[peerId, maxId]]);
-      for(const key in this.notificationsShown) {
-        if(matchesCancelledRange(key as NotificationKey, accountNumber, ranges)) {
-          this.cancel(key as NotificationKey);
+      for(const key of [...Object.keys(this.notificationsShown), ...this.buildingKeys] as NotificationKey[]) {
+        if(matchesCancelledRange(key, accountNumber, ranges)) {
+          this.cancel(key);
         }
       }
 
@@ -349,7 +320,7 @@ export class UiNotificationsManager {
         return;
       }
 
-      // * can be undefined if push is decrypted here
+      // * undefined when the service worker could not tell whose the push is; one decrypted has it by its key
       if(
         notificationData.accountNumber !== undefined &&
         notificationData.accountNumber !== getCurrentAccount()
@@ -538,21 +509,30 @@ export class UiNotificationsManager {
       if(!message || !message.pFlags.unread) return;
     }
 
-    const result = await this.finishNotification({
-      notification,
-      account,
-      accountNumber,
-      isDifferentAccount,
-      isOtherTabActive,
-      peerId,
-      peerString,
-      peerTitle,
-      hideContent: isLocked,
-      custom: {
-        msg_id: '' + message.mid,
-        peerId: '' + peerId
-      }
-    });
+    // * a reaction is of a message that may well be read
+    const buildingKey = !peerReaction ? notification.key : undefined;
+    buildingKey && this.buildingKeys.add(buildingKey);
+    let result: boolean;
+    try {
+      result = await this.finishNotification({
+        notification,
+        account,
+        accountNumber,
+        isDifferentAccount,
+        isOtherTabActive,
+        peerId,
+        peerString,
+        peerTitle,
+        hideContent: isLocked,
+        isCancelled: buildingKey ? () => !this.buildingKeys.has(buildingKey) : undefined,
+        custom: {
+          msg_id: '' + message.mid,
+          peerId: '' + peerId
+        }
+      });
+    } finally {
+      buildingKey && this.buildingKeys.delete(buildingKey);
+    }
 
     if(result && await apiManagerProxy.pushSingleManager.isRegistered()) {
       webPushApiManager.ignorePushByMid(peerId, message.mid);
@@ -698,7 +678,8 @@ export class UiNotificationsManager {
     hideContent,
     self,
     custom,
-    locKey
+    locKey,
+    isCancelled
   }: {
     notification: NotifyOptions,
     account: Account,
@@ -714,7 +695,9 @@ export class UiNotificationsManager {
     self?: User.user,
     custom: PushNotificationObject['custom'],
     /** the server's loc_key this notification stands in for, so a click routes the same way */
-    locKey?: string
+    locKey?: string,
+    /** the message was read while the notification was built: nothing is shown */
+    isCancelled?: () => boolean
   }) {
     const hasMoreThanOneAccount = (await AccountController.getTotalAccounts()) > 1;
     if((hasMoreThanOneAccount && isOtherTabActive) || isDifferentAccount) {
@@ -735,6 +718,11 @@ export class UiNotificationsManager {
       notification.message = I18n.format('PasscodeLock.NotificationDescription', true);
     }
 
+    if(isCancelled?.()) {
+      return;
+    }
+
+    notification.isCancelled = isCancelled;
     return this.notify(notification, {
       custom,
       // * only routing matters here: the service-worker fallback reads it back on click
@@ -1020,6 +1008,11 @@ export class UiNotificationsManager {
     } catch(e) {
       try {
         const registration = await navigator.serviceWorker.ready;
+        if(data.isCancelled?.()) {
+          delete this.notificationsShown[key];
+          return;
+        }
+
         await registration.showNotification(data.title, notificationOptions);
         const notifications = await registration.getNotifications({tag: notificationOptions.tag});
         notification = notifications[notifications.length - 1];
@@ -1032,6 +1025,14 @@ export class UiNotificationsManager {
         webPushApiManager.setLocalNotificationsDisabled();
         return;
       }
+    }
+
+    // * the message was read while the notification was shown by the service worker
+    if(data.isCancelled?.()) {
+      notification.hidden = true;
+      this.closeNotification(notification);
+      delete this.notificationsShown[key];
+      return;
     }
 
     notification.onclick = () => {
@@ -1093,6 +1094,7 @@ export class UiNotificationsManager {
   public async cancel(key: NotificationKey) {
     const notification = this.notificationsShown[key];
     this.log('cancel', key, notification);
+    this.buildingKeys.delete(key);
     if(notification) {
       this.closeNotification(notification);
       delete this.notificationsShown[key];

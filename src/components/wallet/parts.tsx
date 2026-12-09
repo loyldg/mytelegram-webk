@@ -19,7 +19,8 @@ import {formatFullSentTime} from '@helpers/date';
 import {copyTextToClipboard} from '@helpers/clipboard';
 import {toastNew} from '@components/toast';
 import type {WalletHistoryItem, WalletPendingTransfer} from '@components/wallet/store';
-import {absNanos, formatGrams, formatGramsCut, isCryptoTopUp, shortAddress, splitGrams, walletProviderName} from '@components/wallet/format';
+import {absNanos, formatGrams, formatGramsBalance, formatGramsCut, isCryptoTopUp, shortAddress, walletProviderName} from '@components/wallet/format';
+import {formatGramsWithUnit} from '@components/wallet/transferText';
 import liteMode from '@helpers/liteMode';
 import bigInt from 'big-integer';
 import {WalletNftImage, WalletNftName, walletNftKindText, walletNftPicture} from '@components/wallet/collectibles';
@@ -29,6 +30,8 @@ import {canonicalTonAddress} from '@lib/wallet/transferMessages';
 import {findSettledTransfer} from '@components/wallet/settledTransfer';
 import {normalizeWalletHash, WALLET_STREAM_ID_PREFIX} from '@lib/wallet/stream';
 import {Skeleton} from '@components/skeleton';
+import {getAccountSession, isSessionLeaving} from '@lib/accounts/getCurrentAccount';
+import noop from '@helpers/noop';
 import styles from '@components/wallet/wallet.module.scss';
 
 /**
@@ -65,16 +68,15 @@ export function WalletHeader(props: {
  * The balance at the end of a header
  */
 export function WalletHeaderBalance(props: {nanos: string}) {
-  const parts = () => splitGrams(props.nanos);
-  return <CurrencyBalance icon={<IconTsx icon="gram_filled" />}>{parts().whole}{parts().fraction}</CurrencyBalance>;
+  const text = () => formatGramsBalance(props.nanos);
+  return (
+    <CurrencyBalance icon={<IconTsx icon="gram_filled" />} label={formatGramsWithUnit(props.nanos, text())}>
+      {text()}
+    </CurrencyBalance>
+  );
 }
 
-/**
- * An amount of Grams inside a line of text, as the app's receipts write one
- */
-export function WalletTonAmount(props: {nanos: string | number, /** cut to this many decimals */ decimals?: number}) {
-  return <span class="ton-amount"><IconTsx icon="gram_filled" class="ton-amount-icon" /> {props.decimals ? formatGramsCut(props.nanos, props.decimals) : formatGrams(props.nanos)}</span>;
-}
+export {walletGramsInline, WalletTonAmount} from '@components/wallet/gramsAmount';
 
 /**
  * `+2.46` as the history shows an amount (iOS WalletTransactionItemComponent): up to three decimals cut, never
@@ -115,12 +117,12 @@ function Badge(props: {icon: Icon, outgoing?: boolean, children?: JSX.Element}) 
 
 /** `incoming`: the way the row shows it went, a transfer to oneself reads as incoming (iOS) */
 export function getTransactionKind(transaction: WalletTransaction, incoming = isIncoming(transaction)): LangPackKey {
-  if(transaction.pFlags.key_change) return 'Wallet.Row.KeyChange';
-  if(transaction.nft) return incoming ? 'Wallet.Row.CollectibleIn' : 'Wallet.Row.CollectibleOut';
+  if(transaction.pFlags.key_change) return 'WalletKeyUpdate';
+  if(transaction.nft) return incoming ? 'WalletIncomingTransferNft' : 'WalletOutgoingTransferNft';
   const peer = transaction.peer;
-  if(peer._ === 'walletTransactionPeerOnramp') return isCryptoTopUp(peer.provider_name) ? 'Wallet.Row.CryptoTopUp' : 'Wallet.Row.CardTopUp';
+  if(peer._ === 'walletTransactionPeerOnramp') return isCryptoTopUp(peer.provider_name) ? 'WalletTransactionTopUpCrypto' : 'WalletTransactionTopUp';
   if(peer._ === 'walletTransactionPeerAddress') return incoming ? 'Wallet.Row.Deposit' : 'Wallet.Row.Withdrawal';
-  return incoming ? 'Wallet.Row.Incoming' : 'Wallet.Row.Outgoing';
+  return incoming ? 'WalletIncomingTransfer' : 'WalletOutgoingTransfer';
 }
 
 export function isIncoming(transaction: WalletTransaction) {
@@ -205,7 +207,7 @@ export function TransactionTitle(props: {
         if(p?._ === 'walletTransactionPeerOnramp') return i18n(getTransactionKind(props.transaction));
         if(p && 'address' in p) return p.domain || addressTitle(p.address, props.chips);
         if(props.pending) return addressTitle(props.pending.address, props.chips);
-        return i18n(props.transaction?.pFlags.key_change ? 'Wallet.Row.KeyChange' : 'Wallet.Row.Withdrawal');
+        return i18n(props.transaction?.pFlags.key_change ? 'WalletKeyUpdate' : 'Wallet.Row.Withdrawal');
       })()}
     >
       {/* * the name loads as a resource: its own boundary waits for it, not the screen's — that one would take the whole
@@ -219,7 +221,7 @@ export function TransactionTitle(props: {
 function ItemsChange(props: {incoming?: boolean, color?: AmountColor}) {
   return (
     <CurrencyAmount
-      amount={<span>{props.incoming ? '+' : '\u2013'}{i18n('Wallet.Row.Items', [1])}</span>}
+      amount={i18n(props.incoming ? 'WalletIncomingCollectibleAmount' : 'WalletOutgoingCollectibleAmount')}
       color={props.color}
     />
   );
@@ -256,8 +258,8 @@ export function WalletHistoryRow(props: {
   const animated = liteMode.isAvailable('animations');
   const sending = () => !!pending() && !pending().failed;
   const kind = (): JSX.Element => {
-    if(failed()) return i18n('Wallet.Row.Failed');
-    if(pending()) return i18n(pending().nft ? 'Wallet.Row.CollectibleOut' : pending().userId ? 'Wallet.Row.Outgoing' : 'Wallet.Row.Withdrawal');
+    if(failed()) return i18n('WalletFailed');
+    if(pending()) return i18n(pending().nft ? 'WalletOutgoingTransferNft' : pending().userId ? 'WalletOutgoingTransfer' : 'Wallet.Row.Withdrawal');
     const peer = transaction().peer;
     if(peer._ === 'walletTransactionPeerOnramp') return walletProviderName(peer.provider_name);
     return i18n(getTransactionKind(transaction(), incoming()));
@@ -291,7 +293,7 @@ export function WalletHistoryRow(props: {
         <Show when={sending() && animated} fallback={date()}>
           <span class={styles.rowStatus}>
             <span data-wallet-row-date style={{opacity: 0}} aria-hidden="true">{date()}</span>
-            <span data-wallet-row-sending>{i18n('Wallet.Row.Sending')}</span>
+            <span data-wallet-row-sending>{i18n('WalletSending')}</span>
           </span>
         </Show>
         <Show when={nft()}>{(item) => <WalletNftChip item={item()} />}</Show>
@@ -429,6 +431,13 @@ export async function openWalletTransaction(
       const status = store.status();
       return store.session.decryptComment(status, transaction, status.state.address);
     },
+    // * a pointer over the cover gets the client ready, of the key this device holds already: nothing is restored or
+    // * settled for it
+    prepareComment: () => {
+      const status = store.status(), accountSession = getAccountSession();
+      if(status?.presence !== 'ready') return;
+      store.session.prepareClient(status, () => !isSessionLeaving(accountSession)).catch(noop);
+    },
     decryptCommentOnOpen: options.decryptCommentOnOpen,
     suggestFirstGrams: !options.decryptCommentOnOpen,
     sendTo: async(target) => {
@@ -452,7 +461,7 @@ export async function openWalletTransaction(
 /**
  * An address onto the clipboard, with the toast that says so
  */
-export function copyWalletAddress(address: string, langPackKey: LangPackKey = 'Wallet.AddressCopied') {
+export function copyWalletAddress(address: string, langPackKey: LangPackKey = 'WalletAddressCopiedBulletin') {
   copyTextToClipboard(address);
   toastNew({langPackKey});
 }
@@ -462,7 +471,7 @@ export function copyWalletAddress(address: string, langPackKey: LangPackKey = 'W
  */
 export function showWalletFeesInfo() {
   import('@components/confirmationPopup').then(({default: confirmationPopup}) => confirmationPopup({
-    titleLangKey: 'Wallet.FeesTitle',
+    titleLangKey: 'WalletNetworkFee',
     descriptionLangKey: 'Wallet.FeesText',
     button: {langKey: 'OK'}
   })).catch(() => {});

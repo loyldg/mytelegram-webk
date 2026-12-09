@@ -108,6 +108,45 @@ defineStories('Pickers', [
     }
   },
   {
+    id: 'requestPeer/groups',
+    title: 'Pick groups for a bot that joins them',
+    managers: {
+      appUsersManager: {getCommonChats: () => ({_: 'messages.chats', chats: []})}
+    },
+    open: async(ctx) => {
+      const {default: selectRequestPeers} = await import('@components/popups/requestPeer');
+      selectRequestPeers({
+        button: {
+          _: 'buttonTypeRequestPeer',
+          button_id: 1,
+          max_quantity: 2,
+          peer_type: {_: 'requestPeerTypeChat', pFlags: {bot_participant: true}}
+        },
+        requestingPeerId: ctx.peer('bot')
+      }).catch(noop);
+    }
+  },
+  {
+    id: 'requestPeer/channelAdmin',
+    title: 'Pick a channel for a bot that asks to be its admin',
+    open: async(ctx) => {
+      const {default: selectRequestPeers} = await import('@components/popups/requestPeer');
+      selectRequestPeers({
+        button: {
+          _: 'buttonTypeRequestPeer',
+          button_id: 1,
+          max_quantity: 1,
+          peer_type: {
+            _: 'requestPeerTypeBroadcast',
+            pFlags: {},
+            bot_admin_rights: {_: 'chatAdminRights', pFlags: {post_messages: true, edit_messages: true}}
+          }
+        },
+        requestingPeerId: ctx.peer('bot')
+      }).catch(noop);
+    }
+  },
+  {
     id: 'pickCountry',
     title: 'Country picker',
     open: async(ctx) => {
@@ -166,6 +205,23 @@ defineStories('Pickers', [
       ]);
 
       openPollLinkEditorPopup({initialUrl: 'https://telegram.org/', onSubmit: noop}, HotReloadGuard);
+    }
+  },
+  {
+    // A poll answer's link, pressed: what it is and where it goes, before Open. The host is long, and its end is
+    // what names the site
+    id: 'pollLink/preview',
+    title: 'Poll link — open it',
+    open: async(ctx) => {
+      const [{openPollLinkPreviewPopup}, {default: HotReloadGuard}] = await Promise.all([
+        import('@components/popups/pollLink'),
+        import('@lib/solidjs/hotReloadGuardProvider')
+      ]);
+
+      openPollLinkPreviewPopup({
+        url: 'https://gift.telegram.org.example.com/a/premium/claim/1',
+        message: ctx.message()
+      }, HotReloadGuard);
     }
   },
   {

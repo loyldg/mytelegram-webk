@@ -25,6 +25,8 @@ const REACHED_INDIRECTLY: {[file: string]: string} = {
   'aiEditorPopup/aiEditorPopup.tsx': 'the `aiEditor` story imports the folder index, which re-exports it',
   'aiEditorPopup/context.ts': 'the AI editor and Create with AI stories use this shared context factory; it does not open a popup',
   'starsPay.tsx': 'the `payment/starsPay` story goes through `PopupPayment.create`, which picks it for a Stars form',
+  'myQrCode/layout.ts': 'the QR screen\'s geometry; `openLayout` is where the card goes while a panel is open, not a popup',
+  'myQrCode/premiumToast.ts': 'a toast the QR screen shows for a Premium-only choice, not a popup',
   'indexTsx.tsx': 'the popup base component, not a popup'
 };
 
@@ -123,8 +125,10 @@ describe('popup sandbox live-readiness', () => {
         // Inline literals count as well — a hand-built payment form is fixture data with no import.
         // `sandbox-` is how those made-up ids are spelled, whether the literal is the id itself
         // ('sandbox-gift-code') or carries it in a path ('https://t.me/call/sandbox-call-link').
+        // A refusal the story answers with is made up too: live, the real manager answers instead.
         const looksSynthetic = usesFixture ||
           /_: '/.test(story.block) ||
+          /makeError\(|Promise\.reject\(/.test(story.block) ||
           /localhost|location\.origin|['/]sandbox-/.test(story.block);
         if(!looksSynthetic) stale.push(story.id);
       }

@@ -61,6 +61,13 @@ export class AppCallsManager extends AppManager {
   }
 
   public saveCall(call: PhoneCall) {
+    // * the tab weighs a request's age by the device's clock (CallsController.isIncomingCallRequestPlausible), so its
+    // * date is the device's, as a message's is: by the server's, a clock ahead by more than the ring window dropped
+    // * every incoming call as too old
+    if(call._ === 'phoneCallRequested') {
+      call.date -= this.timeManager.getServerTimeOffset();
+    }
+
     const isDiscarded = call._ === 'phoneCallDiscarded';
     this.log('saveCall', call.id, call._, isDiscarded ? (call as PhoneCall.phoneCallDiscarded).reason?._ : undefined);
     const oldCall = this.calls.get(call.id);
@@ -102,11 +109,12 @@ export class AppCallsManager extends AppManager {
         accountNumber: this.getAccountNumber()
       }, tab.source);
     } else if(anyTab) {
+      // * no tab shows the account: the least idle one shows the call - to no tab in particular, every tab would
       MTProtoMessagePort.getInstance<false>().invokeVoid('callNotification', {
         callerId: call.admin_id,
         callId: call.id,
         accountNumber: this.getAccountNumber()
-      });
+      }, anyTab.source);
     }
 
     return call;
@@ -323,6 +331,12 @@ export class AppCallsManager extends AppManager {
       call,
       user_id: this.appUsersManager.getUserInput(userId)
     });
+    // * calling them from here, before the answer's updates: a join or an edit among them settles the row
+    try {
+      this.appGroupCallsManager.registerConferenceInvite(call, userId, updates);
+    } catch(error) {
+      this.log.error('invite conference participant registration failed after RPC acceptance', error);
+    }
     try {
       this.apiUpdatesManager.processUpdateMessage(updates);
     } catch(error) {

@@ -13,7 +13,7 @@ import appDownloadManager from '@lib/appDownloadManager';
 import {MyMessage} from '@appManagers/appMessagesManager';
 import {MyPhoto} from '@appManagers/appPhotosManager';
 import canSaveMessageMedia from '@appManagers/utils/messages/canSaveMessageMedia';
-import getMediaFromMessage from '@appManagers/utils/messages/getMediaFromMessage';
+import {getMediaFromMessageOrRich} from '@appManagers/utils/messages/getMediaFromMessage';
 import wrapRichText from '@richTextProcessor/wrapRichText';
 import {MediaSearchContext} from '@components/appMediaPlaybackController';
 import AppMediaViewerBase, {MEDIA_VIEWER_CLASSNAME} from '@components/mediaViewer/base';
@@ -22,7 +22,7 @@ import {ButtonMenuItemOptionsVerifiable} from '@components/buttonMenu';
 import showDeleteMessagesPopup from '@components/popups/deleteMessages';
 import Scrollable from '@components/scrollable';
 import AppSharedMediaTab from '@components/sidebarRight/tabs/sharedMediaTab';
-import {ChatType} from '@components/chat/chatType';
+import {ChatType, getMessageChatType} from '@components/chat/chatType';
 import getFwdFromName from '@appManagers/utils/messages/getFwdFromName';
 import TranslatableMessage from '@components/translatableMessage';
 import {MAX_FILE_SAVE_SIZE} from '@appManagers/constants';
@@ -33,7 +33,8 @@ import Button from '@components/button';
 import onQuoteClick from '@helpers/dom/onQuoteClick';
 import {canCopyMediaToClipboard, canCopyVideoFrameToClipboard} from '@helpers/copyMediaToClipboard';
 import toHHMMSS from '@helpers/string/toHHMMSS';
-import {getPeerProfilePhotoActions, reportProfilePhoto, setMainProfilePhoto} from '@components/mediaViewer/profilePhotoActions';
+import {getPeerProfilePhotoActions, isPeerCurrentPhoto, reportProfilePhoto, setMainProfilePhoto} from '@components/mediaViewer/profilePhotoActions';
+import {isChatPhotoMessage} from '@appManagers/utils/messages/filterMessagesByInputFilter';
 import {setButtonLoader} from '@components/putPreloader';
 import copyMessageMediaWithFeedback from '@components/copyMessageMediaWithFeedback';
 import {canEditMessageMediaWithEditor, getEditMediaLangKey} from '@components/chat/editMessageMedia';
@@ -43,6 +44,8 @@ import apiManagerProxy from '@lib/apiManagerProxy';
 import {batch, createSignal} from 'solid-js';
 import {render} from 'solid-js/web';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import Modes from '@config/modes';
+import runJump from '@components/mediaViewer/jumpMessage';
 
 const isItemIndex = (index: number) => typeof(index) === 'number' && index >= 0;
 
@@ -114,7 +117,7 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
       processItem: (item) => {
         const isForDocument = this.searchContext.inputFilter._ === 'inputMessagesFilterDocument';
         const {mid, peerId} = item;
-        const media = getMediaFromMessage(item, true);
+        const media = getMediaFromMessageOrRich(item);
 
         if(!media) return;
 
@@ -276,23 +279,26 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
     return this.searchContext.isScheduled ? this.managers.appMessagesManager.getScheduledMessageByPeer(peerId, mid) : this.managers.appMessagesManager.getMessageByPeer(peerId, mid);
   }
 
-  onPrevClick = async(target: AppMediaViewerTargetType) => {
-    this.openMedia({
-      message: this.local ? target.message : await this.getMessageByPeer(target.peerId, target.mid),
-      index: target.index,
-      target: target.element,
-      fromRight: -1
-    });
-  };
+  protected lastJumpId = 0;
 
-  onNextClick = async(target: AppMediaViewerTargetType) => {
-    this.openMedia({
-      message: this.local ? target.message : await this.getMessageByPeer(target.peerId, target.mid),
-      index: target.index,
-      target: target.element,
-      fromRight: 1
+  protected jump(target: AppMediaViewerTargetType, fromRight: number) {
+    const jumpId = ++this.lastJumpId;
+    return runJump({
+      isLatest: () => jumpId === this.lastJumpId,
+      isClosing: () => this.closing,
+      getMessage: () => this.local ? target.message : this.getMessageByPeer(target.peerId, target.mid),
+      open: (message) => this.openMedia({
+        message,
+        index: target.index,
+        target: target.element,
+        fromRight
+      })
     });
-  };
+  }
+
+  onPrevClick = (target: AppMediaViewerTargetType) => this.jump(target, -1);
+
+  onNextClick = (target: AppMediaViewerTargetType) => this.jump(target, 1);
 
   onDeleteClick = async() => {
     const managers = bindManagersToSession(this.managers);
@@ -320,7 +326,7 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
     showDeleteMessagesPopup(
       target.peerId,
       [target.mid],
-      ChatType.Chat,
+      this.getTargetChatType(target.message),
       () => {
         this.target = {element: this.content.media} as any;
         this.close();
@@ -373,10 +379,12 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
           }
         }
 
+        const type = this.getTargetChatType(message);
         hotReloadGuard.appImManager.setInnerPeer({
           peerId: message.peerId,
           lastMsgId: mid,
-          threadId
+          threadId,
+          type: type === ChatType.Chat ? undefined : type
         });
       });
     }
@@ -389,7 +397,7 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
       return;
     }
     const {message, index} = this.target;
-    const media = getMediaFromMessage(message, true, index);
+    const media = getMediaFromMessageOrRich(message, index);
     if(!media) return;
     appDownloadManager.downloadToDisc({media, queueId: hotReloadGuard.appImManager.chat.bubbles.lazyLoadQueue.queueId});
   };
@@ -398,6 +406,7 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
     const {message, index} = this.target;
     copyMessageMediaWithFeedback({
       message,
+      media: getMediaFromMessageOrRich(message, index),
       index,
       video: this.getShownVideo(),
       button: this.btnMenuCopy,
@@ -434,7 +443,7 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
   };
 
   private getPhotoId({message, index}: AppMediaViewerTargetType) {
-    return (getMediaFromMessage(message, true, index) as MyPhoto).id;
+    return (getMediaFromMessageOrRich(message, index) as MyPhoto).id;
   }
 
   onSetMainPhotoClick = async() => {
@@ -456,7 +465,7 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
       this.author.nameEl.append(i18n('SponsoredMessageAd'));
     }
 
-    const media = getMediaFromMessage(message, true);
+    const media = getMediaFromMessageOrRich(message);
     const loadPromises: Promise<any>[] = [];
     const richTextOptions: Parameters<typeof wrapRichText>[1] = {
       maxMediaTimestamp: ((media as MyDocument)?.type === 'video' && (media as MyDocument).duration) || undefined,
@@ -546,15 +555,18 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
     return this.albumThumbItems[0]().length > 1 ? getAlbumThumbsHeight() : 0;
   }
 
+  // * the scheduled chat's and the welcome messages' ids are their own, not the history's
+  private getTargetChatType(message: MyMessage) {
+    return getMessageChatType(message as Message.message, this.searchContext?.isScheduled);
+  }
+
   private getTargetMessage(target: Pick<AppMediaViewerTargetType, 'peerId' | 'mid' | 'message'>) {
     if(target.message) {
       return target.message;
     }
 
     // * synchronous: whether the strip is there decides the media's room before the viewer opens
-    return this.searchContext?.isScheduled ?
-      apiManagerProxy.getMessageFromStorage(`${target.peerId}_scheduled`, target.mid) :
-      apiManagerProxy.getMessageByPeer(target.peerId, target.mid);
+    return apiManagerProxy.getMessageByPeerOrScheduled(target.peerId, target.mid, this.searchContext?.isScheduled);
   }
 
   // * an album is the messages of one grouped_id, or the items of one message that carries several (paid
@@ -605,7 +617,7 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
       let item = cache.get(thumbKey);
       if(!item) {
         const targetMessage = this.getTargetMessage(target);
-        const media = targetMessage && getMediaFromMessage(targetMessage, true, target.index) as MyPhoto | MyDocument;
+        const media = targetMessage && getMediaFromMessageOrRich(targetMessage, target.index) as MyPhoto | MyDocument;
         if(!media) {
           break;
         }
@@ -723,6 +735,11 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
     actions.forEach(([buttons, hide]) => {
       buttons.forEach((button) => {
         if(button instanceof HTMLElement) {
+          // * hidden on every page until its rights come: with the keyboard layer, the focus it holds stays in the
+          // * viewer rather than dropping to the page's body
+          if(hide && Modes.a11y && button.contains(button.ownerDocument.activeElement)) {
+            this.wholeDiv.focus({preventScroll: true});
+          }
           button.classList.toggle('hide', hide);
         } else {
           button.verify = () => !hide;
@@ -759,15 +776,14 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
 
     const mid = message.mid;
     const fromId = (message as Message.message).fwd_from && !message.fromId ? getFwdFromName((message as Message.message).fwd_from) : message.fromId;
-    const media = getMediaFromMessage(message, true, index);
+    const media = getMediaFromMessageOrRich(message, index);
 
     const isSponsored = !!(message as Message.message).pFlags.sponsored || !message.fromId;
     const noAuthor = isSponsored;
     const isServiceMessage = message._ === 'messageService';
-    const action = isServiceMessage ? (message as Message.messageService).action : undefined;
-    const isChatPhotoEdit = !!action &&
-      (action._ === 'messageActionChannelEditPhoto' || action._ === 'messageActionChatEditPhoto') &&
-      message.peerId.isAnyChat();
+    const isChatPhotoEdit = isChatPhotoMessage(message) && message.peerId.isAnyChat();
+    // * the photo the chat wears goes by changing the chat's photo, an earlier one with its message, as in tdesktop
+    const isCurrentChatPhoto = isChatPhotoEdit && isPeerCurrentPhoto(message.peerId, (media as MyPhoto)?.id);
 
     // "edit" reopens the media in the editor and replaces the message with the result,
     // so it needs the composer of the very chat this message lives in (see onEditClick)
@@ -782,14 +798,18 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
     // the independent checks settle.
     this.deleteAsChatPhoto = false;
     this.setMessageActionVisibility({cantForward: true, cantCopy: true, cantDownload: true, cantDelete: true, cantEdit: true});
+    const canChangeInfo = isChatPhotoEdit ?
+      this.managers.appChatsManager.hasRights(message.peerId.toChatId(), 'change_info') :
+      Promise.resolve(false);
     const permissionsPromise = Promise.all([
       this.managers.appPeersManager.noForwards(message.peerId),
       isServiceMessage || noAuthor ? Promise.resolve(false) : this.managers.appMessagesManager.canForward(message),
-      isChatPhotoEdit ?
-        this.managers.appChatsManager.hasRights(message.peerId.toChatId(), 'change_info') :
+      isCurrentChatPhoto ?
+        canChangeInfo :
         // * a local message (an Instant View's, a bot's preview) is in no history to be deleted from
         this.local ? Promise.resolve(false) : this.managers.appMessagesManager.canDeleteMessage(message),
-      canOpenEditor ? this.managers.appMessagesManager.canEditMessage(message, 'text') : Promise.resolve(false)
+      canOpenEditor ? this.managers.appMessagesManager.canEditMessage(message, 'text') : Promise.resolve(false),
+      canChangeInfo
     ]);
 
     this.removeTimestamps();
@@ -831,19 +851,19 @@ export default class AppMediaViewer extends AppMediaViewerBase<'caption', 'delet
       this.setPositionCounter();
     }
 
-    void permissionsPromise.then(([noForwards, canForward, canDelete, canEdit]) => {
+    void permissionsPromise.then(([noForwards, canForward, canDelete, canEdit, canChangeChatInfo]) => {
       if(this.target?.message !== message) return;
       const cantForward = !canForward;
       const cantDownload = (isServiceMessage ? noForwards : cantForward && !isSponsored) || !canSaveMessageMedia(message, noForwards);
       const copyFrame = canCopyVideoFrameToClipboard(media as MyDocument);
       const cantCopy = cantDownload || !(copyFrame || canCopyMediaToClipboard(media));
       const cantDelete = !canDelete;
-      this.deleteAsChatPhoto = isChatPhotoEdit && !cantDelete;
+      this.deleteAsChatPhoto = isCurrentChatPhoto && !cantDelete;
       // * a chat's photo: the right asked for it is to change the chat's info
       const photoActions = isChatPhotoEdit && (media as MyPhoto)?._ === 'photo' ? getPeerProfilePhotoActions({
         peerId: message.peerId,
         photoId: (media as MyPhoto).id,
-        canChangeInfo: canDelete
+        canChangeInfo: canChangeChatInfo
       }) : undefined;
       // * the message's own video, not a link preview's, as tdesktop has it
       const isOwnVideo = (message as Message.message).media?._ === 'messageMediaDocument' && (media as MyDocument)?.type === 'video';

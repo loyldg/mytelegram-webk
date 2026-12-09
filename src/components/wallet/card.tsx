@@ -20,9 +20,9 @@ import styles from '@components/wallet/wallet.module.scss';
 /** iOS writes a dash where the fiat value goes until the rate is known */
 export const WALLET_NO_FIAT = '—';
 
-/** a balance's value in fiat: an empty wallet's without decimals (iOS: `$0`) */
+/** a balance's value in fiat: an empty wallet's without decimals (iOS: `$0`); nothing until the rate is known, not a zero */
 export function formatWalletBalanceFiat(nanos: string, fiatPerGram: number, currency: string) {
-  return formatFiat(nanos, fiatPerGram, currency, nanos === '0' ? 0 : undefined);
+  return fiatPerGram ? formatFiat(nanos, fiatPerGram, currency, nanos === '0' ? 0 : undefined) : '';
 }
 
 export type WalletCardHandle = {
@@ -30,7 +30,9 @@ export type WalletCardHandle = {
   /** the screen's scroll choreography; none without a header to fly to */
   scroll?: WalletCardScroll,
   /** the gem's middle and visible width on the card, px from the card's corner */
-  gem: () => {x: number, y: number, width: number}
+  gem: () => {x: number, y: number, width: number},
+  /** the 3D card held flat against the pointer and the gyroscope (`WalletCard.holdTilt`) */
+  holdTilt: (held: boolean) => void
 };
 
 /**
@@ -42,21 +44,22 @@ export type WalletCardHandle = {
 export default function WalletCardView(props: {
   /** nanos */
   balance: Accessor<string>,
-  /** empty until the rate is known */
-  fiat: Accessor<string>,
+  /** the fiat line's rate: a dash until it is known */
   fiatPerGram: Accessor<number>,
   currency: Accessor<string>,
   name: Accessor<string>,
   address: Accessor<string>,
   /** the card is on screen and its screen is the active one */
   visible: Accessor<boolean>,
+  /** how the balance is written in its two parts: cut to cents unless given */
+  balanceParts?: (nanos: string) => {whole: string, fraction: string},
   scroller?: Accessor<HTMLElement>,
   /** what the scroll needs from the screen: its header, the layer over the history, the history's last piece */
   header?: Accessor<WalletCardScrollHeader>,
   overlay?: Accessor<HTMLElement>,
   room?: Accessor<HTMLElement>,
   onReady?: (handle: WalletCardHandle) => void,
-  onClick?: () => void
+  onClick?: (e: MouseEvent) => void
 }) {
   let root: HTMLDivElement, fold: HTMLDivElement, shadow: HTMLDivElement, background: HTMLCanvasElement,
     face: HTMLDivElement, design: HTMLDivElement, shading: HTMLDivElement, gem: HTMLCanvasElement,
@@ -68,12 +71,13 @@ export default function WalletCardView(props: {
   let card: WalletCard;
 
   const fiatText = (value: string) => value || WALLET_NO_FIAT;
+  const balanceParts = props.balanceParts ?? splitGrams;
   const showStaticBalance = () => {
-    const {whole, fraction: fractionText} = splitGrams(props.balance());
+    const {whole, fraction: fractionText} = balanceParts(props.balance());
     amount.textContent = whole;
     // * the space before the ticker is its margin (visual/card/card.ts showBalance)
     fraction.textContent = fractionText;
-    fiatValue.textContent = fiatText(props.fiat());
+    fiatValue.textContent = fiatText(formatWalletBalanceFiat(props.balance(), props.fiatPerGram(), props.currency()));
   };
 
   // * the card's balance on its way to the header: built here, shown in the screen's layer over the history
@@ -167,7 +171,8 @@ export default function WalletCardView(props: {
         const s = root.offsetWidth / DESIGN.width;
         const [x, y] = card ? card.gemCenter() : cardGemCenter(I18n.getIsRTL());
         return {x: x * s, y: y * s, width: DESIGN.gemWidth * s};
-      }
+      },
+      holdTilt: (held) => card?.holdTilt(held)
     });
 
     if(!card) {
@@ -185,13 +190,13 @@ export default function WalletCardView(props: {
     }
 
     // * the digits as every other amount of the wallet writes them, the flat card's included
-    card.setBalanceFormatter(splitGrams);
+    card.setBalanceFormatter(balanceParts);
     createEffect(on(props.balance, (nanos) => card.setBalance(nanos)));
 
     // * the fiat line follows the counting balance, in the chosen currency; a dash until the rate is known
     createEffect(() => {
       const perGram = props.fiatPerGram(), code = props.currency();
-      card.setFiatFormatter((nanos) => fiatText(perGram ? formatWalletBalanceFiat(nanos, perGram, code) : ''));
+      card.setFiatFormatter((nanos) => fiatText(formatWalletBalanceFiat(nanos, perGram, code)));
     });
 
     // * the background canvas covers all the card paints, its rim included: scrolled away, nothing is drawn
@@ -227,7 +232,7 @@ export default function WalletCardView(props: {
       return;
     }
 
-    props.onClick?.();
+    props.onClick?.(e);
   };
 
   const addressLines = () => groupAddress(props.address() || '', 6);

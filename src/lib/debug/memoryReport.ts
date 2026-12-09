@@ -20,7 +20,7 @@
  */
 
 import {MOUNT_CLASS_TO} from '@config/debug';
-import {canvasBytes, formatBytes, MemoryEvent, ThreadMemoryStats, withMemoryStatsTimeout} from '@lib/debug/memoryStats';
+import {formatBytes, MemoryEvent, sumCanvasBytes, ThreadMemoryStats, withMemoryStatsTimeout} from '@lib/debug/memoryStats';
 
 type Counted = {total: number, detached: number};
 
@@ -109,11 +109,21 @@ export default async function memoryReport(options?: {quiet?: boolean}) {
   let rendererBytes = 0, rendererDetachedBytes = 0;
   // * The registry holds WeakRefs so it cannot keep a dropped renderer alive; a ref that no longer
   // * derefs is one already collected, which is exactly the healthy case and counts as nothing
+  const shownSyncedPlayers = new Set<any>();
   ctx.emojiRenderers?.forEach((entry: any) => {
     const renderer = entry?.deref ? entry.deref() : entry;
     if(!renderer) return;
     ++renderers.total;
-    const bytes = canvasBytes(renderer.canvas);
+    renderer.playersSynced?.forEach((player: any, elements: Set<HTMLElement>) => {
+      for(const element of elements) {
+        if(element.isConnected) {
+          shownSyncedPlayers.add(player);
+          break;
+        }
+      }
+    });
+    // * a box taller than a band has a canvas a band (`@helpers/dom/nearBands`)
+    const bytes = renderer.querySelectorAll ? sumCanvasBytes(renderer.querySelectorAll('canvas')) : 0;
     rendererBytes += bytes;
     if(!renderer.isConnected) {
       ++renderers.detached;
@@ -147,16 +157,16 @@ export default async function memoryReport(options?: {quiet?: boolean}) {
   for(const player of allPlayers) {
     ++players.total;
     const canvases = asArray(player.canvas);
-    let attached = false;
-    for(const canvas of canvases) {
-      playerBytes += canvasBytes(canvas);
-      if(canvas.isConnected) attached = true;
-    }
+    playerBytes += sumCanvasBytes(canvases);
+    let attached = canvases.some((canvas) => canvas.isConnected);
 
     // * An 'emoji' offscreen player owns no canvas of its own - it paints onto its renderer's - so
     // * fall back to its containers. LottiePlayer.el is an ARRAY: reading .isConnected off it
     // * directly is always undefined and would report every such player as detached.
     if(!attached) attached = asArray(player.el).some((el) => el.isConnected);
+    // * A renderer's synced player keeps a container of its own, never in the page: it is attached while an emoji
+    // * it is drawn for stands in the page
+    if(!attached) attached = shownSyncedPlayers.has(player);
     if(!attached) ++players.detached;
   }
   report.lottiePlayers = describe(players, playerBytes);
@@ -166,7 +176,7 @@ export default async function memoryReport(options?: {quiet?: boolean}) {
   let frames = 0, frameBytes = 0;
   ctx.framesCache?.cache?.forEach((entry: any) => {
     entry.frames?.forEach((frame: any) => frameBytes += frame.byteLength || 0);
-    entry.framesNew?.forEach((frame: any) => frameBytes += canvasBytes(frame));
+    frameBytes += sumCanvasBytes(entry.framesNew?.values() ?? []);
     frames += (entry.frames?.size || 0) + (entry.framesNew?.size || 0);
   });
   report.lottieFrameCache = `${ctx.framesCache?.cache?.size || 0} caches | ${frames} frames | ${formatBytes(frameBytes)}`;
@@ -205,8 +215,7 @@ export default async function memoryReport(options?: {quiet?: boolean}) {
   metrics.scrollablesLive = scrollables.live;
 
   const canvases = document.querySelectorAll('canvas');
-  let domCanvasBytes = 0;
-  canvases.forEach((canvas) => domCanvasBytes += canvasBytes(canvas));
+  const domCanvasBytes = sumCanvasBytes(canvases);
   report.domCanvases = `${canvases.length} | ${formatBytes(domCanvasBytes)} of canvas (GPU)`;
   metrics.domCanvases = canvases.length;
 

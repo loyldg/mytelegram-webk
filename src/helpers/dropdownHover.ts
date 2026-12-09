@@ -39,6 +39,11 @@ export default class DropdownHover extends EventListenerBase<{
   protected detachClickEvent: () => void;
   private keyboardTrigger: HTMLElement;
 
+  /** How long the closed panel stays laid out: `delay` is its own fade's, a subclass may keep it longer. */
+  protected getCloseDelay(delay: number): number {
+    return delay;
+  }
+
   constructor(options: {
     element: DropdownHover['element'],
     ignoreOutClickClassName?: string
@@ -203,7 +208,9 @@ export default class DropdownHover extends EventListenerBase<{
 
   public toggle = async(enable?: boolean) => {
     // if(!this.element) return;
-    const willBeActive = (!!this.element.style.display && enable === undefined) || enable;
+    // * by whether it is open, not shown: closing, it is still laid out a while (`getCloseDelay`), and a press then opens
+    // * it again
+    const willBeActive = enable ?? !this.isActive();
     if(this.init) {
       if(willBeActive) {
         this.init();
@@ -218,7 +225,7 @@ export default class DropdownHover extends EventListenerBase<{
     }
 
     const delay = IS_TOUCH_SUPPORTED || !liteMode.isAvailable('animations') ? 0 : ANIMATION_DURATION;
-    if((this.element.style.display && enable === undefined) || enable) {
+    if(willBeActive) {
       const res = this.dispatchResultableEvent('open');
       await Promise.all(res);
 
@@ -275,7 +282,7 @@ export default class DropdownHover extends EventListenerBase<{
         this.element.style.display = 'none';
         this.forceClose = false;
         this.dispatchEvent('closed');
-      }, delay);
+      }, this.getCloseDelay(delay));
 
       /* if(isTouchSupported) {
         const scrollHeight = this.container.scrollHeight;

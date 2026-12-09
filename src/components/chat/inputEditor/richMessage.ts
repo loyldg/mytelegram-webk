@@ -21,11 +21,16 @@ import checkRTL from '@helpers/string/checkRTL';
 import getDocumentInput from '@appManagers/utils/docs/getDocumentInput';
 import getPhotoInput from '@appManagers/utils/photos/getPhotoInput';
 import {MESSAGES_ALBUM_MAX_SIZE} from '@appManagers/constants';
+import chunk from '@helpers/array/chunk';
 import {
+  CHAT_TABLE_MAX_COLSPAN,
+  CHAT_TABLE_MAX_ROWSPAN,
   CHAT_TABLE_TITLE_NODE_NAME,
-  CHAT_TABLE_WRAPPER_NODE_NAME
+  CHAT_TABLE_WRAPPER_NODE_NAME,
+  chatTableCellSpan
 } from '@components/chat/inputEditor/tableSchema';
 import {getEffectiveCodeBlockLanguage} from '@components/chat/inputEditor/codeLanguage';
+import {isNewRichMediaUpload} from '@components/chat/inputEditor/richMedia';
 import {
   BUTTON_ROW_NODE_NAME,
   MAX_BUTTONS_PER_ROW,
@@ -40,6 +45,9 @@ import {
 } from '@components/chat/inputEditor/richButtonModel';
 import {getPageButtonRowAlign} from '@components/wrappers/buttonTypes';
 import {canAnchorTextHoldLink} from '@components/chat/inputEditor/richMessageEditability';
+import type {TiptapMark, TiptapMarks} from '@components/chat/inputEditor/types';
+import anchorHref from '@lib/richTextProcessor/anchorHref';
+import {SINGLE_EMOJI_REG_EXP} from '@lib/richTextProcessor';
 
 type RichMessageDocumentOptions = {
   draft?: boolean,
@@ -73,13 +81,7 @@ export function splitOversizedRichMediaCollage(
 > {
   if(block.items.length <= MESSAGES_ALBUM_MAX_SIZE) return [block];
 
-  const chunks = Array.from(
-    {length: Math.ceil(block.items.length / MESSAGES_ALBUM_MAX_SIZE)},
-    (_value, index) => block.items.slice(
-      index * MESSAGES_ALBUM_MAX_SIZE,
-      (index + 1) * MESSAGES_ALBUM_MAX_SIZE
-    )
-  );
+  const chunks = chunk(block.items, MESSAGES_ALBUM_MAX_SIZE);
   return chunks.map((items, index) => {
     const caption = index === chunks.length - 1 ? block.caption : emptyPageCaption();
     const item = items[0];
@@ -87,6 +89,16 @@ export function splitOversizedRichMediaCollage(
       {...item, caption} :
       {...block, items, caption};
   });
+}
+
+/** A named target as the composer holds it: a link to itself, with its name */
+function anchorLinkAttributes(name: string) {
+  return {href: anchorHref(name), richAnchorName: name};
+}
+
+/** The name of the named target a mark is, if it is one */
+function markAnchorName(mark: TiptapMark) {
+  return mark.type === 'link' ? stringAttribute(mark, 'richAnchorName') : '';
 }
 
 function plainRichText(text: string): RichText {
@@ -107,7 +119,7 @@ function dateFlags(value: unknown): RichText.textDate['pFlags'] {
   };
 }
 
-function wrapRichTextMark(text: RichText, mark: NonNullable<JSONContent['marks']>[number]): RichText {
+function wrapRichTextMark(text: RichText, mark: TiptapMark): RichText {
   switch(mark.type) {
     case 'bold':
       return {_: 'textBold', text};
@@ -129,7 +141,7 @@ function wrapRichTextMark(text: RichText, mark: NonNullable<JSONContent['marks']
       return {_: 'textMarked', text};
     case 'link': {
       const url = typeof(mark.attrs?.href) === 'string' ? mark.attrs.href : '';
-      const anchorName = typeof(mark.attrs?.richAnchorName) === 'string' ? mark.attrs.richAnchorName : '';
+      const anchorName = markAnchorName(mark);
       if(anchorName) return {_: 'textAnchor', text, name: anchorName};
       if(url.startsWith('mailto:')) {
         const email = url.slice('mailto:'.length);
@@ -167,11 +179,52 @@ function wrapRichTextMark(text: RichText, mark: NonNullable<JSONContent['marks']
   }
 }
 
-function applyRichTextMarks(text: RichText, marks: JSONContent['marks'] = []): RichText {
-  for(let index = marks.length - 1; index >= 0; --index) {
-    text = wrapRichTextMark(text, marks[index]);
+type MarkedRichText = {
+  text: RichText,
+  marks: TiptapMarks,
+  keys: string[]
+};
+
+/**
+ * Inline texts as one rich text: a mark that runs over several of them wraps them once, as an entity
+ * spans its range, and the one that runs the farthest goes outermost. Wrapped each on its own they
+ * are neighbouring equal wrappers, which the server merges — losing a custom emoji that is the first
+ * one's only content: an edited `[textBold(emoji), textBold(" A new look")]` came back as
+ * `textBold(" A new look")`.
+ */
+function wrapMarkRuns(items: MarkedRichText[]): RichText {
+  const texts: RichText[] = [];
+  for(let index = 0; index < items.length;) {
+    const {marks, keys} = items[index];
+    if(!marks.length) {
+      texts.push(items[index++].text);
+      continue;
+    }
+
+    let markIndex = 0, end = index + 1;
+    keys.forEach((key, candidate) => {
+      let candidateEnd = index + 1;
+      while(candidateEnd < items.length && items[candidateEnd].keys.includes(key)) ++candidateEnd;
+      if(candidateEnd > end) {
+        markIndex = candidate;
+        end = candidateEnd;
+      }
+    });
+
+    const key = keys[markIndex];
+    const run = items.slice(index, end).map((item) => {
+      const at = item.keys.indexOf(key);
+      return {
+        text: item.text,
+        marks: item.marks.filter((_, markAt) => markAt !== at),
+        keys: item.keys.filter((_, keyAt) => keyAt !== at)
+      };
+    });
+    texts.push(wrapRichTextMark(wrapMarkRuns(run), marks[markIndex]));
+    index = end;
   }
-  return text;
+
+  return concatRichText(texts);
 }
 
 function stringAttribute(node: JSONContent, ...names: string[]) {
@@ -199,52 +252,112 @@ function richButtonToAttrs(button: {text: RichText, type: PageButton['type'], st
   return value && richButtonAttributes(value, richTextToTiptapInlineContent(button.text));
 }
 
+/** An inline node's own text, without its marks */
 function inlineNodeToRichText(node: JSONContent): RichText {
   if(node.type === RICH_BUTTON_NODE_NAME) {
-    // a button's look is its style; formatting around it does not carry over
     const button = richButtonFromAttrs(node.attrs);
     return button ? {_: 'textButton', ...button} : EMPTY_RICH_TEXT;
   }
 
-  let text: RichText;
   if(node.type === 'text') {
-    text = plainRichText(node.text || '');
+    return plainRichText(node.text || '');
   } else if(node.type === 'hardBreak') {
-    text = plainRichText('\n');
+    return plainRichText('\n');
   } else if(node.type === 'customEmoji') {
     const documentId = node.attrs?.documentId ?? node.attrs?.id;
     const alt = stringAttribute(node, 'emoji', 'alt', 'name');
-    text = documentId === undefined || documentId === null ? plainRichText(alt) : {
+    return documentId === undefined || documentId === null ? plainRichText(alt) : {
       _: 'textCustomEmoji',
       document_id: documentId,
       alt
     };
   } else if(node.type === 'inlineMath') {
     const source = stringAttribute(node, 'source', 'latex');
-    text = source ? {_: 'textMath', source} : EMPTY_RICH_TEXT;
+    return source ? {_: 'textMath', source} : EMPTY_RICH_TEXT;
   } else if(node.type === 'mention') {
     const label = stringAttribute(node, 'label', 'text');
     const userId = node.attrs?.userId ?? node.attrs?.id;
     const inner = plainRichText(label);
-    text = userId === undefined || userId === null ? inner : {
+    return userId === undefined || userId === null ? inner : {
       _: 'textMentionName',
       text: inner,
       user_id: userId
     };
   } else if(node.type === 'inlineRichAnchor') {
     const name = stringAttribute(node, 'name');
-    text = name ? {_: 'textAnchor', text: EMPTY_RICH_TEXT, name} : EMPTY_RICH_TEXT;
+    return name ? {_: 'textAnchor', text: EMPTY_RICH_TEXT, name} : EMPTY_RICH_TEXT;
   } else if(node.content?.length) {
-    text = inlineContentToRichText(node.content);
-  } else {
-    text = plainRichText(stringAttribute(node, 'label', 'alt', 'source', 'caption'));
+    return inlineContentToRichText(node.content);
   }
 
-  return applyRichTextMarks(text, node.marks);
+  return plainRichText(stringAttribute(node, 'label', 'alt', 'source', 'caption'));
+}
+
+/**
+ * The marks with a link to `href` among them. A link inside a named target takes the target's place there, keeping its
+ * name: the composer holds a target given another address so, and sends it back as the target around the link
+ * (`withAnchorLinkMarks`)
+ */
+/** The address a link of rich text goes to, as a link mark has it */
+export function richTextLinkHref(text: RichText.textUrl | RichText.textEmail | RichText.textPhone) {
+  switch(text._) {
+    case 'textUrl':
+      return text.url;
+    case 'textEmail':
+      return `mailto:${text.email}`;
+    default:
+      return `tel:${text.phone}`;
+  }
+}
+
+function withLinkMark(marks: TiptapMarks, href: string): TiptapMarks {
+  const at = marks.findIndex((mark) => markAnchorName(mark));
+  if(at === -1) return [...marks, {type: 'link', attrs: {href}}];
+  return marks.map((mark, index) => index === at ? withHref(mark, href) : mark);
+}
+
+/** a named target as the marker it is sent as, with nothing in it (`textAnchor` around `textEmpty`) */
+function anchorMarker(name: string): JSONContent {
+  return {type: 'inlineRichAnchor', attrs: {name}};
+}
+
+/** the link mark `mark` leading to `href` */
+function withHref(mark: TiptapMark, href: string) {
+  return {...mark, attrs: {...mark.attrs, href}};
+}
+
+/**
+ * A named target's text given another address (the link dialog and the formatting keep its name on the link) is the
+ * target and a link there: the target goes around the link (`textAnchor` holding `textUrl`), one target over the rest
+ * of its text. Sent as the target alone, the address was dropped without a word. The link inside is its own
+ * (`richAnchorLink`): joined with a link of the same address next to the target, it would split the target where
+ * other formatting crosses into it
+ */
+function withAnchorLinkMarks(marks: TiptapMarks): TiptapMarks {
+  for(let at = 0; at < marks.length; ++at) {
+    const mark = marks[at], name = markAnchorName(mark);
+    const href = name && anchorHref(name);
+    if(!name || mark.attrs.href === href) continue;
+    return [
+      ...marks.slice(0, at),
+      withHref(mark, href),
+      {...mark, attrs: {...mark.attrs, richAnchorName: null, richAnchorLink: name}},
+      ...marks.slice(at + 1)
+    ];
+  }
+  return marks;
 }
 
 export function inlineContentToRichText(content: JSONContent[] = []): RichText {
-  return concatRichText(content.map(inlineNodeToRichText));
+  return wrapMarkRuns(content.map((node) => {
+    // a button's look is its style; formatting around it does not carry over
+    const marks = node.type === RICH_BUTTON_NODE_NAME ? [] : withAnchorLinkMarks(node.marks || []);
+    return {
+      text: inlineNodeToRichText(node),
+      marks,
+      keys: marks.map((mark) => JSON.stringify(mark))
+    };
+  }));
 }
 
 function joinRichTextLines(lines: RichText[]): RichText {
@@ -694,7 +807,7 @@ function nodeToPageBlocks(node: JSONContent, draft: boolean): PageBlock[] {
       return block ? [block] : [];
     }
     case 'richMedia': {
-      if(node.attrs?.uploadId) return [];
+      if(isNewRichMediaUpload(node.attrs)) return [];
       const block = richMediaPageBlock(node);
       return block?._ === 'pageBlockCollage' ?
         splitOversizedRichMediaCollage(block) :
@@ -945,7 +1058,7 @@ function collectDocumentMediaResources(document: JSONContent) {
   const photos = new Map<string, Photo.photo>();
   const documents = new Map<string, Document.document>();
   const visit = (node: JSONContent) => {
-    if(node.type === 'richMedia' && !node.attrs?.uploadId) {
+    if(node.type === 'richMedia' && !isNewRichMediaUpload(node.attrs)) {
       (node.attrs?.photos || []).forEach((photo: Photo) => {
         if(photo?._ === 'photo') photos.set(String(photo.id), photo);
       });
@@ -1053,20 +1166,9 @@ export function richTextToTiptapInlineContent(
     case 'textMarked':
       return richTextToTiptapInlineContent(text.text, [...marks, {type: 'highlight'}]);
     case 'textUrl':
-      return richTextToTiptapInlineContent(text.text, [...marks, {
-        type: 'link',
-        attrs: {href: text.url}
-      }]);
     case 'textEmail':
-      return richTextToTiptapInlineContent(text.text, [...marks, {
-        type: 'link',
-        attrs: {href: `mailto:${text.email}`}
-      }]);
     case 'textPhone':
-      return richTextToTiptapInlineContent(text.text, [...marks, {
-        type: 'link',
-        attrs: {href: `tel:${text.phone}`}
-      }]);
+      return richTextToTiptapInlineContent(text.text, withLinkMark(marks, richTextLinkHref(text)));
     case 'textMentionName':
       return richTextToTiptapInlineContent(text.text, [...marks, {
         type: 'mentionName',
@@ -1079,23 +1181,26 @@ export function richTextToTiptapInlineContent(
       }]);
     case 'textAnchor':
       if(text.text._ === 'textEmpty') {
-        return [{type: 'inlineRichAnchor', attrs: {name: text.name}}];
+        return [anchorMarker(text.name)];
       }
-      // code, a link or a date cannot sit under the link mark: the anchor becomes the marker it is
-      // sent as, where its text starts — the server wraps a paragraph in a marked anchor itself
+      // code, a date or a mention cannot sit under the link mark: the anchor becomes the marker it is
+      // sent as, where its text starts — the server wraps a paragraph in a marked anchor itself. A link
+      // inside it can: the anchor loads as the target, the link's piece keeping its address (`withLinkMark`)
       if(!canAnchorTextHoldLink(text, marks.map((mark) => mark.type))) {
         return [
-          {type: 'inlineRichAnchor', attrs: {name: text.name}},
+          anchorMarker(text.name),
           ...richTextToTiptapInlineContent(text.text, marks)
         ];
       }
       return richTextToTiptapInlineContent(text.text, [...marks, {
         type: 'link',
-        attrs: {href: `#${text.name}`, richAnchorName: text.name}
+        attrs: anchorLinkAttributes(text.name)
       }]);
     case 'textMath':
       return [{type: 'inlineMath', attrs: {source: text.source}, marks: marks.length ? marks : undefined}];
     case 'textCustomEmoji':
+      // * one emoji or nothing, as it is sent (validateRichMessage): other text is not hidden under a picture
+      if(text.alt && !SINGLE_EMOJI_REG_EXP.test(text.alt)) return plainTextToInlineContent(text.alt, marks);
       return [{
         type: 'customEmoji',
         attrs: {
@@ -1214,8 +1319,8 @@ function tableCellToTiptap(cell: PageTableCell): JSONContent {
   return {
     type: cell.pFlags.header ? 'tableHeader' : 'tableCell',
     attrs: {
-      colspan: cell.colspan || 1,
-      rowspan: cell.rowspan || 1,
+      colspan: chatTableCellSpan(cell.colspan, CHAT_TABLE_MAX_COLSPAN),
+      rowspan: chatTableCellSpan(cell.rowspan, CHAT_TABLE_MAX_ROWSPAN),
       colwidth: null,
       align: textAlign,
       verticalAlign
@@ -1261,14 +1366,23 @@ function pullquoteBlockToTiptap(block: PageBlock.pageBlockPullquote): JSONConten
   return {type: 'pullquote', content};
 }
 
-function withoutLinkMarks(content: JSONContent[]): JSONContent[] {
-  return content.map((node) => {
+/**
+ * The content without its links (a details title is its toggle). A named target there, which the composer holds
+ * under a link mark, becomes the marker it is sent as where its text starts, rather than going with the link
+ */
+export function withoutLinkMarks(content: JSONContent[]): JSONContent[] {
+  let targetName: string;
+  return content.flatMap((node) => {
+    const name = node.marks?.map((mark) => markAnchorName(mark as TiptapMark)).find(Boolean);
     const marks = node.marks?.filter((mark) => mark.type !== 'link');
-    return {
+    const withoutLinks: JSONContent = {
       ...node,
       marks: marks?.length ? marks : undefined,
       content: node.content ? withoutLinkMarks(node.content) : undefined
     };
+    const startsTarget = name && name !== targetName;
+    targetName = name;
+    return startsTarget ? [anchorMarker(name), withoutLinks] : [withoutLinks];
   });
 }
 

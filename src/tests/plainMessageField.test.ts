@@ -12,7 +12,6 @@ import type {Editor} from '@tiptap/core';
 import {Fragment, Slice} from '@tiptap/pm/model';
 import {typeTextThroughEditorView, useChatInputEditorHarness, type TiptapEditorInternals} from '@/tests/helpers/chatInputEditorHarness';
 
-vi.mock('@environment/webpSupport', () => ({default: true}));
 vi.mock('@components/toast', () => ({toastNew: vi.fn()}));
 
 /** A paste whose clipboard holds `text` as plain text, and `html` beside it when given */
@@ -615,9 +614,7 @@ describe('plain message field', () => {
 
     // a plain field has no heading, and a one-line one no code block, for these to make
     test.each([
-      ['heading', {key: 'H', code: 'KeyH', ctrlKey: true, shiftKey: true}],
-      ['heading level', {key: '1', code: 'Digit1', ctrlKey: true, altKey: true}],
-      ['monospace', {key: 'm', code: 'KeyM', ctrlKey: true}]
+      ['heading level', {key: '1', code: 'Digit1', ctrlKey: true, altKey: true}]
     ] as const)('takes the %s shortcut without throwing', (_name, init) => {
       for(const {editor} of [mountCaption(), mountCaption({withLinebreaks: false})]) {
         editor.setTextWithEntities('line');

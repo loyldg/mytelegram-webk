@@ -47,7 +47,8 @@ type PopupPickUserSelectedItem = {
 
 export type PopupPickUserOptions = Modify<ConstructorParameters<typeof AppSelectPeers>[0], {
   appendTo?: never,
-  managers?: never,
+  /** the popup's own managers - a call's, of the account it is on; else the account it opens on */
+  managers?: AppManagers,
   onSelect?: (chosen: PopupPickUserSelectedItem[]) => Promise<void> | void,
   onClose?: () => void,
   onCloseAfterTimeout?: () => void,
@@ -178,8 +179,11 @@ export default function showPickUserPopup(options: PopupPickUserOptions) {
       key
     };
 
-    if(adding) selected.push(item);
-    else findAndSplice(selected, (item) => item.key === key);
+    // * one item for a chat, as its list has one tick: a list a selection is handed to (a forum's topics, and back)
+    // * reports every chat of it as added
+    if(adding) {
+      if(!selected.some((item) => item.key === key)) selected.push(item);
+    } else findAndSplice(selected, (item) => item.key === key);
 
     if((sel.multiSelect === 'enabled' && selected.length) || !selected.length) {
       return;
@@ -604,6 +608,7 @@ export default function showPickUserPopup(options: PopupPickUserOptions) {
     return (
       <PopupElement
         class="popup-forward selector-picker"
+        managers={options.managers}
         containerClass={options.autoHeight ? 'popup-forward-auto-height' : undefined}
         containerProps={options.containerProps}
         closable
@@ -756,27 +761,34 @@ export async function showPickUser3Popup(
 export function createCopyLinkFooter(options: {
   confirmLangKey: LangPackKey,
   copy: () => void,
-  confirm: () => void
+  confirm: () => void,
+  /** What the button says while it copies — `CopyLink` when omitted. */
+  copyLangKey?: () => LangPackKey,
+  /** A choice about the link that stands above the button (`popup-forward-footer-option`). */
+  option?: () => JSX.Element
 }): Pick<PopupPickUserOptions, 'footer' | 'onChange'> {
   const [selectedCount, setSelectedCount] = createSignal(0);
 
   return {
     onChange: (length) => setSelectedCount(length),
     footer: () => (
-      <PopupElement.FooterButton
-        confirm
-        langKey={selectedCount() ? options.confirmLangKey : 'CopyLink'}
-        callback={() => {
-          if(selectedCount()) {
-            options.confirm();
-            return;
-          }
+      <>
+        {options.option?.()}
+        <PopupElement.FooterButton
+          confirm
+          langKey={selectedCount() ? options.confirmLangKey : (options.copyLangKey?.() ?? 'CopyLink')}
+          callback={() => {
+            if(selectedCount()) {
+              options.confirm();
+              return;
+            }
 
-          options.copy();
-          // Copying is not done with the picker — a recipient may still follow.
-          return false;
-        }}
-      />
+            options.copy();
+            // Copying is not done with the picker — a recipient may still follow.
+            return false;
+          }}
+        />
+      </>
     )
   };
 }

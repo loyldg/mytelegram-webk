@@ -5,6 +5,7 @@ import safePlay from '@helpers/dom/safePlay';
 import setCurrentTime from '@helpers/dom/setCurrentTime';
 import limitSymbols from '@helpers/string/limitSymbols';
 import toHHMMSS from '@helpers/string/toHHMMSS';
+import getKnownDuration from '@helpers/getKnownDuration';
 import appMediaPlaybackController from '@components/appMediaPlaybackController';
 import {VideoTimestamp} from '@components/mediaViewer/base';
 import RangeSelector from '@components/rangeSelector';
@@ -58,7 +59,9 @@ export default class MediaProgressLine extends RangeSelector {
   } = {}) {
     super({
       ariaLabel: 'AccDescr.PlaybackPosition',
-      step: 1000 / 60 / 1000,
+      // * a decimal one: Firefox checks a value against a step of 1/60 with too little precision, takes every time
+      // * shown as invalid and shows its validation message as the bar's tooltip
+      step: 0.01,
       min: 0,
       max: 1,
       withTransition: options.withTransition,
@@ -231,7 +234,8 @@ export default class MediaProgressLine extends RangeSelector {
       return;
     }
 
-    const formattedTime = toHHMMSS(x / width * this.media.duration | 0);
+    // * the length the bar is drawn for (setSeekMax): the media's own, or the message's while the media's is unknown
+    const formattedTime = toHHMMSS(x / width * this.max | 0);
     this.currentTimeElement.textContent = formattedTime;
 
     if(this.segments?.length > 0) {
@@ -300,7 +304,8 @@ export default class MediaProgressLine extends RangeSelector {
       return [];
     }
 
-    const duration = this.media.duration;
+    // * the length the bar is drawn for, as the fill's: a stream's Infinity would put every mark at its start
+    const duration = this.max;
     if(!duration) {
       return [];
     }
@@ -351,6 +356,20 @@ export default class MediaProgressLine extends RangeSelector {
     this.setTimestampsClipPath();
   };
 
+  // * the media's own length, come in after the bar took the one handed in (a stream's Infinity, then its metadata)
+  protected onDurationChange = () => {
+    const max = this.max;
+    this.setSeekMax(max);
+    if(this.max === max) {
+      return;
+    }
+
+    // * what the bar shows over its length, again over the new one: a paused media sends nothing else to redraw it
+    this.setTimestampsClipPath();
+    this.setProgress();
+    this.streamable && this.setLoadProgress();
+  };
+
   protected onEnded = () => {
     this.setProgress();
   };
@@ -396,7 +415,7 @@ export default class MediaProgressLine extends RangeSelector {
     }
 
     const totalWidth = this.segments[this.segments.length - 1].right;
-    const x = value / this.media.duration * totalWidth;
+    const x = value / this.max * totalWidth;
     for(const segment of this.segments) {
       if(segment.left - 2 <= x && x <= segment.left + 3) {
         return segment.time;
@@ -434,9 +453,8 @@ export default class MediaProgressLine extends RangeSelector {
   }
 
   protected setSeekMax(duration?: number) {
-    const realDuration = this.media.duration || 0;
-    if(duration === undefined || realDuration) duration = realDuration;
-    if(this.max = duration) {
+    // * the media's own once known, else the one handed in, if that is one (a caller may hand on a stream's Infinity)
+    if(this.max = getKnownDuration(this.media.duration, duration)) {
       this.seek.setAttribute('max', '' + this.max);
     } else {
       this.media.addEventListener('loadeddata', this.onLoadedData);
@@ -459,9 +477,13 @@ export default class MediaProgressLine extends RangeSelector {
 
     const currentTime = this.media.currentTime;
     this.options.onTimeUpdate?.(currentTime);
-    super.setProgress(currentTime);
+    const filled = super.setProgress(currentTime);
 
-    this.container.style.setProperty('--progress', currentTime / this.media.duration + '');
+    // * the thumb goes where the fill ends: over the length the bar is drawn for, not the media's (Infinity, a stream's),
+    // * and stays on the bar when the playback outruns the message's (rounded) length; nothing is filled without one
+    const progress = this.max ? filled : 0;
+    this.container.style.setProperty('--progress', progress + '');
+    return progress;
   }
 
   public setListeners() {
@@ -470,6 +492,7 @@ export default class MediaProgressLine extends RangeSelector {
     this.media.addEventListener('play', this.onPlay);
     this.media.addEventListener('pause', this.onTimeUpdate);
     this.media.addEventListener('timeupdate', this.onTimeUpdate);
+    this.media.addEventListener('durationchange', this.onDurationChange);
     this.streamable && this.media.addEventListener('progress', this.onProgress);
 
     if(this.options.onHover || this.options.videoTimestamps || this.options.withTime) {
@@ -487,6 +510,7 @@ export default class MediaProgressLine extends RangeSelector {
       this.media.removeEventListener('play', this.onPlay);
       this.media.removeEventListener('pause', this.onTimeUpdate);
       this.media.removeEventListener('timeupdate', this.onTimeUpdate);
+      this.media.removeEventListener('durationchange', this.onDurationChange);
       this.streamable && this.media.removeEventListener('progress', this.onProgress);
     }
 

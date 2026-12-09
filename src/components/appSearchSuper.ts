@@ -6,6 +6,7 @@ import rootScope from '@lib/rootScope';
 import {commitSearchGroups, createSearchGroup, destroySearchRows, getSearchTransitionDuration, SearchGroup, SearchGroupType} from '@components/searchGroup';
 import {horizontalMenu} from '@components/horizontalMenu';
 import LazyLoadQueue from '@components/lazyLoadQueue';
+import sequentialDom from '@helpers/sequentialDom';
 import {putPreloader} from '@components/putPreloader';
 import noop from '@helpers/noop';
 import {reapplyTextHighlights} from '@helpers/dom/textHighlight';
@@ -39,10 +40,13 @@ import safeAssign from '@helpers/object/safeAssign';
 import ScrollableRefiller from '@helpers/scrollableRefiller';
 import findAndSplice from '@helpers/array/findAndSplice';
 import {ScrollStartCallbackDimensions} from '@helpers/fastSmoothScroll';
-import setInnerHTML from '@helpers/dom/setInnerHTML';
+import setInnerHTML, {setDirection} from '@helpers/dom/setInnerHTML';
 import {ReadingManagers} from '@lib/managers';
 import choosePhotoSize from '@appManagers/utils/photos/choosePhotoSize';
 import wrapWebPageDescription from '@components/wrappers/webPageDescription';
+import {isMaskedUrlTrusted, isWebPageUrlMasked} from '@lib/richTextProcessor/isWhitelistedUrl';
+import wrapWholeUrl from '@richTextProcessor/wrapWholeUrl';
+import decodeUrlForDisplay from '@helpers/string/decodeUrlForDisplay';
 import wrapWebPageTitle from '@components/wrappers/webPageTitle';
 import wrapAbbreviation from '@richTextProcessor/wrapAbbreviation';
 import matchUrl from '@richTextProcessor/matchUrl';
@@ -50,7 +54,8 @@ import wrapPlainText from '@richTextProcessor/wrapPlainText';
 import wrapRichText from '@richTextProcessor/wrapRichText';
 import wrapSenderToPeer from '@components/wrappers/senderToPeer';
 import wrapSentTime from '@components/wrappers/sentTime';
-import getMediaFromMessage from '@appManagers/utils/messages/getMediaFromMessage';
+import getMediaFromMessage, {getMediaFromMessageOrRich} from '@appManagers/utils/messages/getMediaFromMessage';
+import {getMessageMediaOrRich, getMessageWithRichMedia} from '@appManagers/utils/richMessage/getRichMessageMedia';
 import filterMessagesByInputFilter from '@appManagers/utils/messages/filterMessagesByInputFilter';
 import getChatMembersString from '@components/wrappers/getChatMembersString';
 import getUserStatusString from '@components/wrappers/getUserStatusString';
@@ -74,6 +79,7 @@ import hasRights from '@appManagers/utils/chats/hasRights';
 import openEditMemberTag from '@components/memberTag/openEditMemberTag';
 import {FOLDER_ID_ARCHIVE, NULL_PEER_ID} from '@appManagers/constants';
 import createParticipantContextMenu from '@helpers/dom/createParticipantContextMenu';
+import {getChannelMembersListChange, getChatMembersListChange} from '@components/membersListChanges';
 import findAndSpliceAll from '@helpers/array/findAndSpliceAll';
 import deferredPromise, {CancellablePromise} from '@helpers/cancellablePromise';
 import {children, createEffect, createRoot, For, on} from 'solid-js';
@@ -205,6 +211,8 @@ class SearchContextMenu {
   private managers: ReadingManagers;
   private noForwards: boolean;
   private message: MyMessage;
+  // * what the copy and download read: a rich message's tile is the photo or video it stands for
+  private mediaMessage: MyMessage;
   private selectedMessages: MyMessage[];
   private copyMediaButton: ButtonMenuItemOptions & {
     verify?: () => boolean | Promise<boolean>
@@ -248,10 +256,13 @@ class SearchContextMenu {
         this.mid = +item.dataset.mid;
         this.isSelected = searchSuper.selection.isMidSelected(this.peerId, this.mid);
         this.message = await managers.appMessagesManager.getMessageByPeer(this.peerId, this.mid);
+        this.mediaMessage = getMessageWithRichMedia(this.message);
         this.noForwards = searchSuper.selection.isSelecting ?
           this.searchSuper.selection.selectionForwardBtn.classList.contains('hide') :
           !(await managers.appMessagesManager.canForward(this.message));
-        this.selectedMessages = searchSuper.selection.isSelecting ? await searchSuper.selection.getSelectedMessages() : undefined;
+        this.selectedMessages = searchSuper.selection.isSelecting ?
+          (await searchSuper.selection.getSelectedMessages()).map((message) => getMessageWithRichMedia(message)) :
+          undefined;
         // this.isSavedDialog = !!(searchSuper.searchContext.peerId === rootScope.myId && searchSuper.searchContext.threadId);
 
         const f = await Promise.all(this.buttons.map(async(button) => {
@@ -306,13 +317,13 @@ class SearchContextMenu {
       text: 'MediaViewer.Context.Copy',
       onClick: this.onCopyMediaClick,
       verify: () => !this.searchSuper.selection.isSelecting &&
-        ChatContextMenu.canCopyMedia(this.message, undefined, this.noForwards, this.attachTo),
+        ChatContextMenu.canCopyMedia(this.mediaMessage, undefined, this.noForwards, this.attachTo),
       keepOpen: true
     }, {
       icon: 'download',
       text: 'MediaViewer.Context.Download',
-      onClick: () => ChatContextMenu.onDownloadClick(this.message, this.noForwards, this.attachTo),
-      verify: () => !this.searchSuper.selection.isSelecting && ChatContextMenu.canDownload(this.message, undefined, this.noForwards, this.attachTo)
+      onClick: () => ChatContextMenu.onDownloadClick(this.mediaMessage, this.noForwards, this.attachTo),
+      verify: () => !this.searchSuper.selection.isSelecting && ChatContextMenu.canDownload(this.mediaMessage, undefined, this.noForwards, this.attachTo)
     }, {
       icon: 'download',
       text: 'Message.Context.Selection.Download',
@@ -366,7 +377,7 @@ class SearchContextMenu {
 
   private onCopyMediaClick = () => {
     copyMessageMediaWithFeedback({
-      message: this.message,
+      message: this.mediaMessage,
       button: this.copyMediaButton
     });
   };
@@ -1065,7 +1076,7 @@ export default class AppSearchSuper {
           const element = findUpClassName(target, 'grid-item');
           return element && !hasMediaSpoiler(element) ? element : undefined;
         },
-        getSource: async(element) => getMessageMediaPeekSource(await this.getItemMessage(element))
+        getSource: async(element) => getMessageMediaPeekSource(await this.getItemMessage(element), undefined, true)
       });
     });
 
@@ -1230,6 +1241,41 @@ export default class AppSearchSuper {
     }
 
     this.onMediaCountersChange?.({photos, videos});
+  }
+
+  /**
+   * Deleted messages leave the rows that show them, the lazy load and the selection. Only the rows: what was fetched,
+   * and where the next page goes on from, stay as they were - a deleted message has nothing behind it to be drawn again
+   * from them. The tab shown, a row of it gone, asks for its next page if its end is in view now - measured with the rows
+   * out, and whatever way it was last scrolled: a list that shrank is scrolled up by the browser itself
+   */
+  public removeDeletedMessagesRows(peerId: PeerId, mids: number[]) {
+    const deleted = new Set(mids);
+    const selector = `[data-peer-id="${peerId}"][data-mid]`;
+    const rows = [...Object.values(this.tabs), this.searchGroupMedia?.list].flatMap((list) => {
+      return list ? [...list.querySelectorAll<HTMLElement>(selector)].filter((row) => deleted.has(+row.dataset.mid)) : [];
+    });
+    if(!rows.length) {
+      return;
+    }
+
+    if(this.selection?.isSelecting) {
+      this.selection.deleteSelectedMids(peerId, mids);
+    }
+
+    const shownTab = this.mediaTab?.contentTab;
+    const fromShownTab = !!shownTab && rows.some((row) => shownTab.contains(row));
+    rows.forEach((row) => this.lazyLoadQueue.delete({div: row}));
+    // * a message's row in a group (the Chats tab, media searched with words) is a dialog element: torn down whole
+    destroySearchRows(rows);
+    if(fromShownTab) {
+      const {scrollable} = this;
+      sequentialDom.measure(() => {
+        if(scrollable.scrollSize - scrollable.clientSize - scrollable.scrollPosition <= scrollable.onScrollOffset) {
+          scrollable.onScrolledBottom?.();
+        }
+      });
+    }
   }
 
   public updateMediaCountersByMessage(message: MyMessage, difference: 1 | -1) {
@@ -1467,11 +1513,11 @@ export default class AppSearchSuper {
   private async processPhotoVideoFilter({message, promises, middleware}: ProcessSearchSuperResult) {
     const sensitive = this.isMessageSensitive(message);
     const element = await this.wrapGridMedia({
-      media: getMediaFromMessage(message, true),
+      media: getMediaFromMessageOrRich(message),
       message,
       middleware,
       promises,
-      spoiler: !!(message.media as MessageMedia.messageMediaPhoto).pFlags.spoiler,
+      spoiler: !!(getMessageMediaOrRich(message) as MessageMedia.messageMediaPhoto).pFlags.spoiler,
       sensitive
     });
 
@@ -1576,7 +1622,11 @@ export default class AppSearchSuper {
   }
 
   private async processUrlFilter({message, promises, middleware}: ProcessSearchSuperResult) {
-    let webPage = (message.media as MessageMedia.messageMediaWebPage)?.webpage as WebPage.webPage | WebPage.webPageEmpty;
+    const preview = (message.media as MessageMedia.messageMediaWebPage)?.webpage ? message.media as MessageMedia.messageMediaWebPage : undefined;
+    let webPage = preview?.webpage as WebPage.webPage | WebPage.webPageEmpty;
+    // * whether the message hides the address the row opens, by the chat's rules: a preview the server did not mark
+    // * safe (below), a text link that does not read as its address
+    let isTextLinkMasked = false;
 
     if(!webPage) {
       const entity = message.totalEntities ? message.totalEntities.find((e: any) => e._ === 'messageEntityUrl' || e._ === 'messageEntityTextUrl') : null;
@@ -1595,6 +1645,7 @@ export default class AppSearchSuper {
 
       if(entity?._ === 'messageEntityTextUrl') {
         url = entity.url;
+        isTextLinkMasked = url !== sliced;
         // display_url = sliced;
       } else {
         url = url || sliced;
@@ -1603,7 +1654,8 @@ export default class AppSearchSuper {
       display_url = url;
 
       const same = message.message === url;
-      if(!url.match(/^(ftp|http|https):\/\//)) {
+      // * one written with a scheme of its own, in any case, keeps it
+      if(!/^[a-z][a-z\d+.-]*:\/\//i.test(url)) {
         display_url = 'https://' + url;
         url = url.includes('@') ? url : 'https://' + url;
       }
@@ -1654,22 +1706,26 @@ export default class AppSearchSuper {
 
     const title = wrapWebPageTitle(webPage);
 
-    const subtitleFragment = wrapWebPageDescription(webPage);
-    const aFragment = htmlToDocumentFragment(wrapRichText(webPage.url || ''));
+    const subtitleFragment = document.createDocumentFragment();
+    // * the site's or the sender's to write, above the address: a few lines, never enough to push it out of sight
+    const descriptionFragment = wrapWebPageDescription(webPage);
+    if(descriptionFragment.firstChild) {
+      const description = document.createElement('span');
+      description.classList.add('search-super-link-description');
+      // * a block of its own: its direction is its text's, whatever the interface's
+      setDirection(description);
+      description.append(descriptionFragment);
+      subtitleFragment.append(description);
+    }
+
+    const aFragment = htmlToDocumentFragment(webPage.url ? wrapWholeUrl(webPage.url) : '');
     const a = aFragment.firstElementChild as HTMLAnchorElement;
     const aIsAnchor = a instanceof HTMLAnchorElement;
     if(aIsAnchor) {
       // * a URL reads left to right in any language
       a.dir = 'ltr';
-      try { // can have 'URIError: URI malformed'
-        a.innerText = decodeURIComponent(a.href);
-      } catch(err) {
-
-      }
-    }
-
-    if(subtitleFragment.firstChild) {
-      subtitleFragment.append('\n');
+      // * decoded to be read, but for the characters it is not drawn as: a direction control would end the isolation
+      a.innerText = decodeUrlForDisplay(a.href);
     }
 
     subtitleFragment.append(a);
@@ -1691,6 +1747,9 @@ export default class AppSearchSuper {
       link: aIsAnchor ? {
         href: a.href,
         onClick: a.getAttribute('onclick'),
+        // * the whole row opens the address, under a title and a description the site or the sender wrote: one the
+        // * message hides asks first, as its preview and its text link do in the chat
+        masked: !a.hasAttribute('onclick') && (preview ? isWebPageUrlMasked(preview, a.href) : isTextLinkMasked && !isMaskedUrlTrusted(a.href)),
         targetBlank: a.target === '_blank'
       } : undefined,
       middleware
@@ -2303,19 +2362,14 @@ export default class AppSearchSuper {
                 return;
               }
 
-              const participants = chatFull.participants as ChatParticipants.chatParticipants;
-              const processedPeerIds = new Set<PeerId>();
-              for(const participant of participants.participants) {
-                const peerId = participant.user_id.toPeerId(false);
-                processedPeerIds.add(peerId);
-                renderParticipant(participant);
+              const change = getChatMembersListChange(chatFull.participants, membersParticipantMap.keys());
+              if(!change) {
+                return;
               }
 
-              membersParticipantMap.forEach((participant, peerId) => {
-                if(!processedPeerIds.has(peerId)) {
-                  deleteByPeerId(peerId);
-                }
-              });
+              change.remove.forEach(deleteByPeerId);
+              renderParticipants(change.draw);
+              this.setCounter(mediaTab.type, change.count);
             };
             rootScope.addEventListener('chat_full_update', onChatFullUpdate);
             middleware.onClean(() => {
@@ -2342,14 +2396,13 @@ export default class AppSearchSuper {
                 return;
               }
 
-              const peerId = getParticipantPeerId(update.prev_participant || update.new_participant);
-              const wasRendered = membersList.has(peerId);
-              if(wasRendered || (update.new_participant as ChannelParticipant.channelParticipantBanned).pFlags?.left) {
+              const {peerId, remove, draw} = getChannelMembersListChange(update, (peerId) => membersList.has(peerId));
+              if(remove) {
                 deleteByPeerId(peerId);
               }
 
-              if((!update.prev_participant || wasRendered) && update.new_participant) {
-                renderParticipant(update.new_participant);
+              if(draw) {
+                renderParticipant(draw);
               }
             };
             rootScope.addEventListener('chat_participant', onParticipantUpdate);
@@ -2452,8 +2505,8 @@ export default class AppSearchSuper {
           return;
         }
 
-        const list = mediaTab.itemsTab.firstElementChild as HTMLUListElement;
-        this.nextRates[mediaTab.type] = (list ? list.childElementCount : 0) + participants.participants.length;
+        // * the server's own count of what it has sent, not the rows drawn (a deleted account is never drawn)
+        this.nextRates[mediaTab.type] = (this.nextRates[mediaTab.type] || 0) + participants.participants.length;
 
         if(participants.participants.length < LOAD_COUNT) {
           this.loaded[mediaTab.type] = true;
@@ -2762,6 +2815,7 @@ export default class AppSearchSuper {
     const onAnyUpdate = xd.onAnyUpdate = async() => {
       if(!middleware()) return;
       const count = await getCount();
+      if(!middleware()) return;
       this.setCounter(mediaTab.type, count);
     };
 
@@ -3217,13 +3271,13 @@ export default class AppSearchSuper {
 
       history.push(...messages.map((m) => ({mid: m.mid, peerId: m.peerId})));
 
-      if(!this.counters[type]) {
-        this.setCounter(type, value.count);
-      }
-
       if(!middleware()) {
         // this.log.warn('peer changed');
         return;
+      }
+
+      if(!this.counters[type]) {
+        this.setCounter(type, value.count);
       }
 
       // ! Фикс случая, когда не загружаются документы при открытой панели разработчиков (происходит из-за того, что не совпадают критерии отбора документов в getSearch)

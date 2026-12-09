@@ -6,6 +6,7 @@ import rootScope from '@lib/rootScope';
 import ListenerSetter from '@helpers/listenerSetter';
 import {attachClickEvent} from '@helpers/dom/clickEvent';
 import findUpClassName from '@helpers/dom/findUpClassName';
+import {createAppWindowFrameScheduler} from '@helpers/appWindow';
 import liteMode from '@helpers/liteMode';
 import I18n from '@lib/langPack';
 import GroupCallVideoTile, {GROUP_CALL_MOVE_DURATION, GROUP_CALL_MOVE_EASING, GroupCallVideoTileType} from '@components/groupCall/videoTile';
@@ -77,8 +78,8 @@ export default class GroupCallVideoGrid {
   private stageSize = {width: 0, height: 0};
   private listWidth = 0;
   private listHeightAnimation: Animation;
-  private layoutFrame: number;
-  private animateNextLayout = false;
+  // * a frame of the window the app is in: the tab's own never fires while it is hidden behind a Document PiP
+  private readonly scheduleLayout = createAppWindowFrameScheduler((animate) => this.layout(animate));
   private destroyed = false;
 
   constructor(private readonly options: {
@@ -229,7 +230,7 @@ export default class GroupCallVideoGrid {
         type,
         participant,
         result.video,
-        (animate) => this.scheduleLayout(animate),
+        this.scheduleLayout,
         original?.videoWidth ? {width: original.videoWidth, height: original.videoHeight} : undefined,
         instance.accountNumber
       );
@@ -267,20 +268,6 @@ export default class GroupCallVideoGrid {
     }
 
     this.landings.delete(tile);
-  }
-
-  private scheduleLayout(animate: boolean) {
-    this.animateNextLayout ||= animate;
-    if(this.layoutFrame !== undefined || this.destroyed) {
-      return;
-    }
-
-    this.layoutFrame = requestAnimationFrame(() => {
-      this.layoutFrame = undefined;
-      const animate = this.animateNextLayout;
-      this.animateNextLayout = false;
-      this.layout(animate);
-    });
   }
 
   /**
@@ -443,9 +430,7 @@ export default class GroupCallVideoGrid {
 
   public destroy() {
     this.destroyed = true;
-    if(this.layoutFrame !== undefined) {
-      cancelAnimationFrame(this.layoutFrame);
-    }
+    this.scheduleLayout.cancel();
 
     this.resizeObserver.disconnect();
     this.tiles.forEach((tile) => tile.destroy());

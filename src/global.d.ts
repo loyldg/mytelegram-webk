@@ -101,15 +101,21 @@ declare global {
     scroll(): void;
   }
 
+  interface NavigationResult {
+    committed: Promise<NavigationEntry>;
+    finished: Promise<NavigationEntry>;
+  }
+
   interface Navigation {
     entries(): NavigationEntry[];
     currentEntry: NavigationEntry;
-    navigate(url: string | URL, options: NavigationOptions): void;
+    canGoBack: boolean;
+    navigate(url: string | URL, options: NavigationOptions): NavigationResult;
     traverseTo(key: string): void;
     updateCurrentEntry(options: NavigationEntryOptions): void;
     addEventListener(type: 'navigate', listener: (event: NavigationEvent) => void): void;
     removeEventListener(type: 'navigate', listener: (event: NavigationEvent) => void): void;
-    back(): void;
+    back(): NavigationResult;
   }
 
   const navigation: Navigation;
@@ -156,10 +162,10 @@ declare global {
     'flac' | 'opus' | 'oga' | 'ogg' | 'ogv' | 'json' |
     'png' | 'avif' | 'jxl' | 'bmp' | 'heic' | 'heif';
 
-  type ApiFileManagerError = 'DOWNLOAD_CANCELED' | 'UPLOAD_CANCELED' | 'FILE_TOO_BIG' | 'REFERENCE_IS_NOT_REFRESHED';
+  type ApiFileManagerError = 'DOWNLOAD_CANCELED' | 'UPLOAD_CANCELED' | 'FILE_TOO_BIG' | 'FILE_EMPTY' | 'REFERENCE_IS_NOT_REFRESHED';
   type StorageError = 'STORAGE_OFFLINE' | 'NO_ENTRY_FOUND' | 'IDB_CREATE_TIMEOUT';
   type ReferenceError = 'NO_NEW_CONTEXT' | 'NO_CONTEXT';
-  type NetworkerError = 'NETWORK_BAD_RESPONSE' | 'NETWORK_BAD_REQUEST' | 'BIND_FAILED';
+  type NetworkerError = 'NETWORK_BAD_RESPONSE' | 'NETWORK_BAD_REQUEST' | 'NETWORK_RESULT_UNREADABLE' | 'BIND_FAILED';
   type FiltersError = 'PINNED_DIALOGS_TOO_MUCH' | 'PINNED_DIALOGS_CHANGED';
   type LottieError = 'FRAME_OUT_OF_RANGE' | 'ITEM_DESTROYED' | 'FILE_INVALID';
 
@@ -187,10 +193,12 @@ declare global {
     | 'TMP_PASSWORD_INVALID'
     | 'PASSWORD_HASH_INVALID'
     | 'SRP_ID_INVALID'
+    | 'SRP_PASSWORD_CHANGED'
     | 'CHANNEL_PRIVATE'
     | 'VOICE_MESSAGES_FORBIDDEN'
     | 'PHOTO_INVALID_DIMENSIONS'
     | 'PHOTO_SAVE_FILE_INVALID'
+    | 'WALLPAPER_INVALID'
     | 'USER_ALREADY_PARTICIPANT'
     | 'USER_WAS_KICKED'
     | 'USERNAME_INVALID'
@@ -206,6 +214,7 @@ declare global {
     | 'USER_NOT_PARTICIPANT'
     | 'PEER_ID_INVALID'
     | 'MSG_VOICE_MISSING'
+    | 'MSG_ID_INVALID'
     | 'CHAT_ADMIN_REQUIRED'
     | 'QUERY_ID_INVALID'
     | 'CHAT_ADMIN_INVITE_REQUIRED'
@@ -226,6 +235,11 @@ declare global {
     | 'NO_USER'
     | 'USER_PRIVACY_RESTRICTED'
     | 'REACTION_INVALID'
+    | 'CHAT_NOT_MODIFIED'
+    | 'CHAT_ABOUT_NOT_MODIFIED'
+    | 'CHAT_TITLE_NOT_MODIFIED'
+    | 'REACTIONS_TOO_MANY'
+    | 'LIMIT_PER_POST_INVALID'
     | 'INVITE_HASH_EXPIRED'
     | 'PHONE_NOT_OCCUPIED'
     | 'PHONE_NUMBER_INVALID'
@@ -247,6 +261,7 @@ declare global {
     | `CALL_MIGRATE_${number}`
     | 'MSG_WAIT_FAILED'
     | 'MSG_WAIT_TIMEOUT'
+    | 'ENCRYPTED_MESSAGE_INVALID'
     | 'SAVED_DIALOGS_UNSUPPORTED'
     | 'YOUR_PRIVACY_RESTRICTED'
     | 'INVITE_REQUEST_SENT'
@@ -275,6 +290,10 @@ declare global {
     | 'REQ_INFO_PHONE_INVALID'
     | 'FILE_REFERENCE_INVALID'
     | 'USER_NOT_MUTUAL_CONTACT'
+    | 'USER_BOT'
+    | 'BOTS_TOO_MUCH'
+    | 'YOU_BLOCKED_USER'
+    | 'USER_KICKED'
     | 'FROZEN_METHOD_INVALID'
     | 'EMAIL_INVALID'
     | 'EMAIL_NOT_ALLOWED'
@@ -303,6 +322,7 @@ declare global {
     | 'PHONE_CODE_EMPTY'
     | 'PHONE_CODE_EXPIRED'
     | 'PHONE_CODE_INVALID'
+    | 'WIDGET_RESPONSE_TIMEOUT'
   ;
 
   type WalletErrorType =

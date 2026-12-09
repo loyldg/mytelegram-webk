@@ -1,4 +1,4 @@
-import type {Document, DocumentAttribute, Message, MessageEntity, PageBlock, PageListItem, PageListOrderedItem, Photo, RichText} from '@layer';
+import type {Document, DocumentAttribute, Message, MessageEntity, MessageMedia, PageBlock, PageListItem, PageListOrderedItem, Photo, RichText} from '@layer';
 import type {LocalTextWithOptionalEntities} from '@types';
 import calcImageInBox from '@helpers/calcImageInBox';
 import mediaSizes from '@helpers/mediaSizes';
@@ -6,6 +6,7 @@ import canSeeMessageMedia from '@lib/appManagers/utils/messages/canSeeMessageMed
 import getGroupedText from '@appManagers/utils/messages/getGroupedText';
 import getMainGroupedMessage from '@appManagers/utils/messages/getMainGroupedMessage';
 import {richMessageToPlainMessage} from '@lib/richMessage';
+import {compareEntities} from '@lib/richTextProcessor/sortEntities';
 
 type HistoryMessage = Message.message | Message.messageService;
 
@@ -121,8 +122,19 @@ function getText(message: Message.message): LocalTextWithOptionalEntities {
 }
 
 /**
+ * A text without the line breaks at its end, and at its start too if asked. Not `/\n+$/`: on a run of breaks that the
+ * text goes on after, that starts over from every break of the run, in the square of its length
+ */
+function trimLineBreaks(text: string, atStart: boolean) {
+  let from = 0, to = text.length;
+  while(to && text[to - 1] === '\n') --to;
+  while(atStart && from < to && text[from] === '\n') ++from;
+  return text.slice(from, to);
+}
+
+/**
  * The text of a message by how it is laid out. A quote and a code block are blocks: the line breaks around one are
- * its edges, not empty lines; inline code is left out, it may not wrap
+ * its edges, not empty lines; of inline code only the line breaks are kept, it may not wrap
  */
 function splitText({text, entities}: LocalTextWithOptionalEntities): TextPart {
   const part: TextPart = {paragraphs: [], quoteParagraphs: [], codeLines: 0, collapsedQuotes: 0};
@@ -138,10 +150,11 @@ function splitText({text, entities}: LocalTextWithOptionalEntities): TextPart {
     }
   }
 
-  blocks.sort((a, b) => a.from - b.from);
-  const addParagraphs = (chunk: string, afterBlock: boolean, beforeBlock: boolean) => {
-    if(afterBlock) chunk = chunk.replace(/^\n+/, '');
-    if(beforeBlock) chunk = chunk.replace(/\n+$/, '');
+  // * of two that start together the one around the other first, inline code last: what is inside a block is the block's
+  blocks.sort((a, b) => compareEntities(a.entity, b.entity) || +(a.entity._ === 'messageEntityCode') - +(b.entity._ === 'messageEntityCode'));
+  // * the line breaks at a chunk's end are a block's edge or the text's end, at its start - after a block - the block's
+  const addParagraphs = (chunk: string, afterBlock: boolean) => {
+    chunk = trimLineBreaks(chunk, afterBlock);
     if(chunk) part.paragraphs.push(...chunk.split('\n'));
   };
 
@@ -152,14 +165,15 @@ function splitText({text, entities}: LocalTextWithOptionalEntities): TextPart {
     }
 
     if(entity._ === 'messageEntityCode') { // * inline: the text around it goes on
-      plain += text.slice(cursor, from);
+      // * its line breaks are drawn: what stands between two is a mark of no width, or they would be trimmed as empty lines
+      plain += text.slice(cursor, from) + text.slice(from, to).replace(/[^\n]+/g, '\u200b');
       cursor = to;
       continue;
     }
 
-    addParagraphs(plain + text.slice(cursor, from), afterBlock, true);
+    addParagraphs(plain + text.slice(cursor, from), afterBlock);
     plain = '';
-    const inner = text.slice(from, to).replace(/^\n+|\n+$/g, '');
+    const inner = trimLineBreaks(text.slice(from, to), true);
     if(entity._ === 'messageEntityPre') {
       part.codeLines += inner.split('\n').length;
     } else if((entity as MessageEntity.messageEntityBlockquote).pFlags?.collapsed) {
@@ -172,7 +186,7 @@ function splitText({text, entities}: LocalTextWithOptionalEntities): TextPart {
     afterBlock = true;
   }
 
-  addParagraphs((plain + text.slice(cursor)).replace(/\n+$/, ''), afterBlock, false);
+  addParagraphs(plain + text.slice(cursor), afterBlock);
   return part;
 }
 
@@ -203,11 +217,23 @@ function getMediaSize(message: Message.message) {
 }
 
 /**
+ * The height a widget message's block has at least, as the chat knows it before the widget runs; nothing where the
+ * chat does not draw widgets
+ */
+export type GetWidgetHeight = (message: Message.message, media: MessageMedia.messageMediaWidget) => number;
+
+function getWidgetBlockHeight(message: Message.message, getWidgetHeight?: GetWidgetHeight) {
+  const media = message.media;
+  return media?._ === 'messageMediaWidget' && getWidgetHeight ? getWidgetHeight(message, media) : 0;
+}
+
+/**
  * A height the bubble of a message has at least - never more than it gets, the bubble's frame left out, when nothing
  * is known of how this chat lays text out: the text in as many lines as it has paragraphs, or as its length makes at
- * the smallest font in the widest bubble; a photo or a video no taller than a phone shows it, in an album a tile
+ * the smallest font in the widest bubble; a photo or a video no taller than a phone shows it, in an album a tile; a
+ * widget as high as `getWidgetHeight` knows it
  */
-export function getBubbleHeightAtLeast(message: HistoryMessage, inAlbum?: boolean) {
+export function getBubbleHeightAtLeast(message: HistoryMessage, inAlbum?: boolean, getWidgetHeight?: GetWidgetHeight) {
   const LINE = 16, SMALL_LINE = 14, LINE_CHARS = 200, MEDIA_SIZE = 240, ALBUM_TILE_SIZE = 120;
   if(message?._ !== 'message') {
     return 0;
@@ -226,7 +252,7 @@ export function getBubbleHeightAtLeast(message: HistoryMessage, inAlbum?: boolea
     height += Math.min(size.h, size.h * MEDIA_SIZE / size.w, inAlbum ? ALBUM_TILE_SIZE : MEDIA_SIZE);
   }
 
-  return height;
+  return height + getWidgetBlockHeight(message, getWidgetHeight);
 }
 
 let measureContext: CanvasRenderingContext2D, measureFont: string;
@@ -243,11 +269,11 @@ export function measureTextWidth(text: string, font: string) {
  * The height of a message's bubble laid out the way the chat lays out its text, still at least: each paragraph in as
  * many lines as its width at the regular weight fills at the widest a line gets (wrapping on words only adds lines),
  * a quote's and a code block's at four fifths of the size,
- * a photo or a video in the box a bubble gives it (less a tenth: a narrow chat shrinks the box), a row of reactions at
- * its lowest, everything else - the frame, a link preview, the comments button, which not every post with comments
- * shows - left out
+ * a photo or a video in the box a bubble gives it (less a tenth: a narrow chat shrinks the box), a widget as high as
+ * `getWidgetHeight` knows it, a row of reactions at its lowest, everything else - the frame, a link preview, the
+ * comments button, which not every post with comments shows - left out
  */
-export function estimateBubbleHeight(message: HistoryMessage, metrics: MessageTextMetrics, inAlbum?: boolean) {
+export function estimateBubbleHeight(message: HistoryMessage, metrics: MessageTextMetrics, inAlbum?: boolean, getWidgetHeight?: GetWidgetHeight) {
   const REACTIONS = 32, POLL_OPTION = 32, ALBUM_TILE_SIZE = 120, SMALL_SCALE = .8;
   if(message?._ !== 'message') {
     return 0;
@@ -278,6 +304,8 @@ export function estimateBubbleHeight(message: HistoryMessage, metrics: MessageTe
   if(media?._ === 'messageMediaPoll') {
     height += media.poll.answers.length * POLL_OPTION;
   }
+
+  height += getWidgetBlockHeight(message, getWidgetHeight);
 
   if(message.reactions?.results?.length) {
     height += REACTIONS;

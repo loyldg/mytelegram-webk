@@ -72,7 +72,6 @@ const fake = vi.hoisted(() => {
     },
     detectMnemonicSchemes: async() => ['rotation'],
     BrowserPlatformHost,
-    IndexedDbJournalStore: class {},
     WalletLifecycle: {
       create: async(host: BrowserPlatformHost) => ({
         importWallet: async(request: {recordId: string, network: string, recoveryWords: string[]}) => {
@@ -207,15 +206,17 @@ const fake = vi.hoisted(() => {
 });
 
 vi.mock('@ton/wallet-engine', () => fake.module);
-vi.mock('@lib/wallet/vault', () => ({default: fake.WalletVault, WalletVaultLockedError: fake.WalletVaultLockedError}));
+vi.mock('@lib/wallet/vault', async() => ({default: fake.WalletVault, WalletVaultLockedError: fake.WalletVaultLockedError, createWalletJournalStore: () => ({}),
+  // * the tabs' lock as it is
+  withTabsLock: (await vi.importActual<typeof import('@lib/wallet/vault')>('@lib/wallet/vault')).withTabsLock
+}));
 vi.mock('@lib/rootScope', () => ({default: {myId: 1, managers: fake.managers}}));
 vi.mock('@lib/wallet/engineHost', () => ({
-  setWalletSubmission: vi.fn(),
   TONCENTER_BASE_URL: 'https://toncenter.com',
   WalletStatuslessHostImpl: class {
     public static made: {closed: boolean}[] = [];
     public closed = false;
-    constructor(public managers?: unknown) {
+    constructor(public managers?: unknown, public submission?: () => unknown) {
       (this.constructor as any).made.push(this);
     }
 
@@ -227,8 +228,13 @@ vi.mock('@lib/wallet/engineHost', () => ({
 
 import WalletSession from '@lib/wallet/walletSession';
 import rootScope from '@lib/rootScope';
-import {setWalletSubmission, WalletStatuslessHostImpl, WalletSubmission} from '@lib/wallet/engineHost';
+import {WalletStatuslessHostImpl, WalletSubmission} from '@lib/wallet/engineHost';
 import pause from '@helpers/schedulers/pause';
+import {installWebLocks, removeWebLocks} from '@/tests/helpers/webLocks';
+
+/** the engine hosts made so far, and the transfer each would route a broadcast by now */
+const hosts = () => (WalletStatuslessHostImpl as any).made as {closed: boolean, managers: unknown, submission?: () => WalletSubmission}[];
+const routedNow = () => hosts().map((host) => host.submission?.()).filter(Boolean);
 
 const OLD_KEY = bytesToHex(fake.signingOf(fake.OLD_WORDS));
 const NEW_KEY = bytesToHex(fake.signingOf(fake.NEW_WORDS));
@@ -333,9 +339,10 @@ describe('sending the update', () => {
     const session = newSession();
     expect(await prepare(session)).toEqual(fake.NEW_WORDS);
 
-    let atBroadcast: WalletCustodyRecord;
+    let atBroadcast: WalletCustodyRecord, routed: WalletSubmission[];
     fake.engine.sendBoc.mockImplementation(async(request: any, config: any) => {
       atBroadcast = structuredClone(fake.disk.custody);
+      routed = routedNow();
       // * the update goes out on the old record's client, whose journal will hold it
       expect(config.recordId).toBe('record-old');
       expect(request.signedBoc).toBe(fake.SIGNED_ROTATION);
@@ -352,7 +359,7 @@ describe('sending the update', () => {
     expect(atBroadcast.pendingRotation).toMatchObject({newSigningKey: NEW_KEY, validUntil: fake.NOW + 300});
     expect(fake.engine.sendBoc.mock.calls[0][0].operationId).toBe(atBroadcast.pendingRotation.operationId);
     // * an update is no transfer: nothing is routed to wallet.sendTransfer
-    expect(vi.mocked(setWalletSubmission)).toHaveBeenLastCalledWith(undefined);
+    expect(routed).toEqual([]);
 
     // * after: one record, the new phrase and key, the old key answered for until the server catches up
     const record = fake.disk.custody;
@@ -479,36 +486,6 @@ describe('an update from before a reload', () => {
 });
 
 describe('an update another tab is sending', () => {
-  /** the Web Locks every tab of the origin shares, in one process */
-  function installLocks() {
-    const held = new Map<string, Promise<void>>();
-    const locks = {
-      request: async(name: string, options: {ifAvailable?: boolean}, callback: (lock: {name: string} | null) => Promise<any>) => {
-        if(options.ifAvailable && held.has(name)) {
-          return callback(null);
-        }
-
-        while(held.has(name)) {
-          await held.get(name);
-        }
-
-        let release: () => void;
-        held.set(name, new Promise<void>((resolve) => release = resolve));
-        try {
-          return await callback({name});
-        } finally {
-          held.delete(name);
-          release();
-        }
-      }
-    };
-
-    Object.defineProperty(navigator, 'locks', {value: locks, configurable: true});
-    return () => {
-      delete (navigator as any).locks;
-    };
-  }
-
   it('is not dropped by a tab that looks before the journal names it', async() => {
     const tabA = newSession();
     const tabB = newSession();
@@ -534,7 +511,7 @@ describe('an update another tab is sending', () => {
   });
 
   it('is left alone by the other tabs while one holds it', async() => {
-    const uninstall = installLocks();
+    installWebLocks();
     try {
       const tabA = newSession();
       const tabB = newSession();
@@ -553,12 +530,12 @@ describe('an update another tab is sending', () => {
       expect(resolvesByB).toBe(0);
       expect(fake.disk.custody.signingKey).toBe(NEW_KEY);
     } finally {
-      uninstall();
+      removeWebLocks();
     }
   });
 
   it('refuses a second update while another tab sends one', async() => {
-    const uninstall = installLocks();
+    installWebLocks();
     try {
       const tabA = newSession();
       const tabB = newSession();
@@ -575,7 +552,7 @@ describe('an update another tab is sending', () => {
       expect(refusal).toMatchObject({type: 'ROTATION_ALREADY_SENDING'});
       expect(fake.engine.sendBoc).toHaveBeenCalledTimes(1);
     } finally {
-      uninstall();
+      removeWebLocks();
     }
   });
 });
@@ -676,8 +653,9 @@ describe('the custody records', () => {
 describe('a transfer whose outcome is unknown', () => {
   const params = {destination: fake.ADDRESS, bounce: false, nanograms: '1000000000'};
   // * what the engine host does with the transfer's broadcast: the server is asked, and answers as it answers
+  let broadcasted: WalletSubmission;
   const broadcast = (answer?: Parameters<WalletSubmission['onAnswer']>[0]) => {
-    const submission = vi.mocked(setWalletSubmission).mock.calls.map(([value]) => value).filter(Boolean).pop();
+    const submission = broadcasted = routedNow().pop();
     submission.rpcStarted = true;
     if(answer) submission.onAnswer(answer);
   };
@@ -721,7 +699,7 @@ describe('a transfer whose outcome is unknown', () => {
     });
 
     const toUser = await newSession().send(status(OLD_KEY), {...params, userId: 5 as UserId});
-    const submission = vi.mocked(setWalletSubmission).mock.calls.map(([value]) => value).filter(Boolean).pop();
+    const submission = broadcasted;
     expect(submission.draft).toBeTruthy();
     expect(toUser.draftRandomId).toBe(submission.randomId);
 
@@ -767,7 +745,7 @@ describe('a transfer whose outcome is unknown', () => {
   });
 
   it('gives each engine client a host of its own, and closes it with its client', async() => {
-    const made = (WalletStatuslessHostImpl as any).made as {closed: boolean}[];
+    const made = hosts();
     made.length = 0;
     const session = newSession();
     await session.getClient(status(OLD_KEY));
@@ -776,6 +754,48 @@ describe('a transfer whose outcome is unknown', () => {
     await session.getClient(status(OLD_KEY));
     for(let i = 0; i < 5; ++i) await pause(0);
     expect(made.map((host) => host.closed)).toEqual([true, false]);
+  });
+
+  // * a dApp's transfer as the engine takes it, and the engine taking it
+  const intent = (unixTimestamp: number) => ({messages: [], expiration: {kind: 'exact', unixTimestamp}}) as any;
+  const submitted = async(request: any) => ({operationId: request.operationId, phase: 'submitted'});
+
+  it('holds a dApp\'s deadline on the chain, never past a transfer\'s own', async() => {
+    fake.engine.send.mockImplementation(submitted);
+    const session = newSession();
+    // * the year 2100, and a minute from now
+    await session.sendTonConnect(status(OLD_KEY), 'ton-connect:77:5', intent(4_102_444_800));
+    await session.sendTonConnect(status(OLD_KEY), 'ton-connect:77:6', intent(fake.NOW + 60));
+    expect(fake.engine.send.mock.calls.map(([request]: any[]) => request.intent.expiration)).toEqual([
+      {kind: 'exact', unixTimestamp: fake.NOW + 300},
+      {kind: 'exact', unixTimestamp: fake.NOW + 60}
+    ]);
+  });
+
+  it('takes its turn the moment nothing sends, leaving no moment another transfer could take it in', async() => {
+    // * the user's own transfer, once it has the turn, keeps it until the engine is done with it
+    let finishOwn: () => void;
+    fake.engine.send.mockImplementation((request: any) => request.operationId.startsWith('ton-connect') ?
+      submitted(request) :
+      new Promise((resolve) => finishOwn = () => resolve(submitted(request))));
+    // * the server's time comes late: whatever waits for it is overtaken
+    let release: () => void;
+    const late = new Promise<void>((resolve) => release = resolve);
+    fake.managers.timeManager.getServerTime.mockImplementation(async() => {
+      await late;
+      return fake.NOW;
+    });
+    const session = newSession();
+    const dApp = session.sendTonConnect(status(OLD_KEY), 'ton-connect:77:7', intent(fake.NOW + 60)).then(() => 'sent', (err) => err.type);
+    for(let i = 0; i < 10; ++i) await pause(0);
+    // * the user presses Send meanwhile: one of the two goes, the other is refused — never the approved request
+    const own = session.send(status(OLD_KEY), params).then(() => 'sent', (err) => err.type);
+    for(let i = 0; i < 10; ++i) await pause(0);
+    release();
+    for(let i = 0; i < 10; ++i) await pause(0);
+    finishOwn?.();
+    expect(await dApp).toBe('sent');
+    expect(await own).toBe('WALLET_SEND_IN_PROGRESS');
   });
 
   it('lets a dApp\'s transfer approved while another one sends wait its turn, as long as the request lasts', async() => {
@@ -787,7 +807,6 @@ describe('a transfer whose outcome is unknown', () => {
     const first = session.send(status(OLD_KEY), params);
     await vi.waitFor(() => expect(fake.engine.send).toHaveBeenCalledTimes(1));
 
-    const intent = (unixTimestamp: number) => ({messages: [], expiration: {kind: 'exact', unixTimestamp}}) as any;
     const dApp = session.sendTonConnect(status(OLD_KEY), 'ton-connect:77:3', intent(fake.NOW + 60));
     // * one whose time is up fails at once instead
     await expect(session.sendTonConnect(status(OLD_KEY), 'ton-connect:77:4', intent(fake.NOW))).rejects.toMatchObject({type: 'WALLET_LINK_EXPIRED'});
@@ -800,9 +819,34 @@ describe('a transfer whose outcome is unknown', () => {
     expect(fake.engine.send).toHaveBeenCalledTimes(2);
   });
 
+  it('goes out with its own recipient and answer while another account of the tab sends', async() => {
+    const made = hosts();
+    made.length = 0;
+    const release: (() => void)[] = [];
+    fake.engine.send.mockImplementation((request: any) => new Promise((resolve) => {
+      release.push(() => resolve({operationId: request.operationId, phase: 'submitted'}));
+    }));
+    // * two accounts of one tab: the first one's transfer is still out when the second one sends
+    const first = new WalletSession(1 as UserId).send(status(OLD_KEY), {...params, userId: 7001 as UserId});
+    await vi.waitFor(() => expect(fake.engine.send).toHaveBeenCalledTimes(1));
+    const second = new WalletSession(2 as UserId).send(status(OLD_KEY), {...params, userId: 7002 as UserId});
+    await vi.waitFor(() => expect(fake.engine.send).toHaveBeenCalledTimes(2));
+
+    // * each engine client's host routes a broadcast by its own account's transfer
+    expect(made).toHaveLength(2);
+    expect(made.map((host) => host.submission?.()?.userId)).toEqual([7001, 7002]);
+    // * the second one ending leaves the first one's in place
+    release[1]();
+    await second;
+    expect(made.map((host) => host.submission?.()?.userId)).toEqual([7001, undefined]);
+    release[0]();
+    await first;
+    expect(made.map((host) => host.submission?.()?.userId)).toEqual([undefined, undefined]);
+  });
+
   it('goes out on the account it was started on, after the tab switched to another', async() => {
     fake.engine.send.mockImplementation(async() => ({operationId: 'op', phase: 'submitted'}));
-    const made = (WalletStatuslessHostImpl as any).made as {managers: unknown}[];
+    const made = hosts();
     made.length = 0;
     const session = newSession();
     const tabManagers = rootScope.managers;
@@ -854,5 +898,85 @@ describe('proving the wallet is this device\'s', () => {
     expect(fake.managers.appWalletManager.disableBackup).not.toHaveBeenCalled();
     await newSession().disableBackup(status(OLD_KEY));
     expect(fake.managers.appWalletManager.disableBackup).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a client made ahead of a press (prepareClient)', () => {
+  const made = () => vi.spyOn(fake.module.WalletClient, 'createStatusless');
+
+  it('is the record\'s, made once, and the client asked for after is that one', async() => {
+    const create = made();
+    const session = newSession();
+    const client = await session.prepareClient(status(OLD_KEY), () => true);
+    expect(client).toBeDefined();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(await session.getClient(status(OLD_KEY))).toBe(client);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not made once what wanted it is gone (its account left) by the time the engine is there', async() => {
+    const create = made();
+    let wanted = true;
+    const session = newSession();
+    const engine = session.getEngine;
+    session.getEngine = function(this: WalletSession) {
+      wanted = false;
+      return engine.call(this);
+    };
+
+    expect(await session.prepareClient(status(OLD_KEY), () => wanted)).toBeUndefined();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('is not made when its account is left while the platform host is got ready', async() => {
+    const create = made();
+    let wanted = true;
+    const session = newSession();
+    const getPlatformHost = (session as any).getPlatformHost;
+    (session as any).getPlatformHost = function(this: WalletSession) {
+      wanted = false;
+      return getPlatformHost.call(this);
+    };
+
+    expect(await session.prepareClient(status(OLD_KEY), () => wanted)).toBeUndefined();
+    expect(create).not.toHaveBeenCalled();
+    expect((session as any).client).toBeUndefined();
+  });
+
+  it('is closed, not kept, when its account is left while it is made', async() => {
+    const create = made();
+    const close = vi.fn(async() => {});
+    create.mockImplementationOnce(async(config: any) => ({config, close}) as any);
+    // * left as soon as the engine is asked to make it
+    const wanted = () => !create.mock.calls.length;
+    const session = newSession();
+
+    expect(await session.prepareClient(status(OLD_KEY), wanted)).toBeUndefined();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect((session as any).client).toBeUndefined();
+    await pause(0);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles nothing: a key update on its way leaves it to the press, as it was', async() => {
+    addPendingRotation();
+    const create = made();
+    const before = structuredClone(fake.disk.custody);
+    expect(await newSession().prepareClient(status(OLD_KEY), () => true)).toBeUndefined();
+    await pause(0);
+    expect(create).not.toHaveBeenCalled();
+    expect(fake.engine.resolvePending).not.toHaveBeenCalled();
+    expect(fake.disk.custody).toEqual(before);
+  });
+
+  it('never takes the place of another client in use', async() => {
+    const session = newSession();
+    const create = made();
+    // * a client of what the server served before (a preview of another key), in use
+    const other = await session.getClient(status(NEW_KEY));
+    create.mockClear();
+    expect(await session.prepareClient(status(OLD_KEY), () => true)).toBeUndefined();
+    expect(create).not.toHaveBeenCalled();
+    expect(await session.getClient(status(NEW_KEY))).toBe(other);
   });
 });

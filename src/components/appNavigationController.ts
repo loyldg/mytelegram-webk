@@ -15,7 +15,8 @@ export type NavigationItem = {
     'esg' | 'multiselect' | 'input-helper' | 'autocomplete-helper' | 'markup' |
     'global-search' | 'voice' | 'mobile-search' | 'filters' | 'global-search-focus' |
     'toast' | 'dropdown' | 'forum' | 'stories' | 'stories-focus' | 'topbar-search' |
-    'settings-popup' | 'profile-popup' | 'settings-search' | 'monoforum' | 'inline-message-input' | 'browser',
+    'settings-popup' | 'profile-popup' | 'settings-search' | 'monoforum' | 'inline-message-input' | 'browser' |
+    'ai-send-style' | 'theme-chooser',
   onPop: (canAnimate: boolean) => boolean | void,
   /**
    * Closes it whatever it is doing - before it ever showed, in the middle of a move - settling once it is
@@ -49,7 +50,7 @@ export class AppNavigationController {
   private escapeHandlers: Array<() => boolean> = [];
   private ignoreNextNavigations: string[];
   private popping: boolean;
-  private modificationQueue: Array<() => void>;
+  private modificationQueue: Array<() => NavigationResult | void>;
   private modificationBusy: boolean;
   private modificationResolve: () => void;
   public onHashChange: () => void;
@@ -113,7 +114,7 @@ export class AppNavigationController {
       ) {
         this.modifyHistoryFromEvent(() => { // * fix hash
           log('will fix hash', destinationHash, this.currentHash);
-          this.replaceState();
+          return this.replaceState();
         });
       }
     };
@@ -307,7 +308,7 @@ export class AppNavigationController {
 
     this.overriddenHash = this.currentHash = hash;
     this.modifyHistoryFromEvent(() => {
-      this.replaceState();
+      return this.replaceState();
     });
     // this.pushState();
   }
@@ -339,9 +340,15 @@ export class AppNavigationController {
       // * otherwise browser will eat the event if you do push and back together
       this.modifyHistoryFromEvent(() => {
         this.log('onItemDeleted: back');
+        // * the item's entry can be gone: the tab's history, frames included (a Mini App, a game), is limited, and
+        // * what they push drives the app's entries out. There is nothing to go back to then, and no navigation comes
+        if(USE_NAVIGATION_API && !navigation.canGoBack) {
+          return;
+        }
+
         this.ignoreNextNavigations.unshift('traverse');
         if(USE_NAVIGATION_API) {
-          navigation.back();
+          return navigation.back();
           // const entries = navigation.entries().reverse().filter((entry) => entry.getState() === this.id);
           // const currentEntryIndex = entries.findIndex((entry) => entry.key === navigation.currentEntry.key);
           // if(currentEntryIndex !== -1) entries.splice(0, currentEntryIndex);
@@ -398,7 +405,7 @@ export class AppNavigationController {
     if(!item.noHistory) {
       this.modifyHistoryFromEvent(() => {
         this.log('onItemAdded: push');
-        this.pushState();
+        return this.pushState();
       });
     }
   }
@@ -428,7 +435,7 @@ export class AppNavigationController {
     this.manual = false;
 
     if(USE_NAVIGATION_API) {
-      navigation.navigate(location.href, {state: this.id, history: 'push'});
+      return navigation.navigate(location.href, {state: this.id, history: 'push'});
     } else {
       history.pushState(this.id, '');
     }
@@ -443,7 +450,7 @@ export class AppNavigationController {
     }
 
     if(USE_NAVIGATION_API) {
-      navigation.navigate(url/* url.hash || '#' */, {state: this.id, history: 'replace'});
+      return navigation.navigate(url/* url.hash || '#' */, {state: this.id, history: 'replace'});
     } else {
       history.replaceState(this.id, '', url);
     }
@@ -483,7 +490,12 @@ export class AppNavigationController {
     };
   }
 
-  private modifyHistoryFromEvent(callback?: () => void) {
+  /**
+   * One change of the history at a time: the next waits for the `navigate` event of the navigation `callback` started.
+   * One that started none, or whose navigation failed before its event, holds nothing up - the reload that locks the
+   * app with its passcode or logs it out waits here too.
+   */
+  private modifyHistoryFromEvent(callback?: () => NavigationResult | void) {
     if(!USE_NAVIGATION_API) {
       callback?.();
       return;
@@ -501,14 +513,24 @@ export class AppNavigationController {
         return;
       }
 
-      this.modificationResolve = () => {
+      const resolve = this.modificationResolve = () => {
+        if(this.modificationResolve !== resolve) { // * its event has come already
+          return;
+        }
+
         this.modificationResolve = undefined;
         this.modificationBusy = false;
         if(this.modificationQueue.length) {
           this.modifyHistoryFromEvent();
         }
       };
-      callback();
+
+      const result = callback();
+      if(result) {
+        result.committed.catch(resolve);
+      } else {
+        resolve();
+      }
     }, 0);
   }
 
@@ -521,13 +543,38 @@ export class AppNavigationController {
     return index === -1 ? undefined : {index, item: this.navigations[index]};
   }
 
+  /** The first entry its owner put up: the one that tagged its entries with `context` */
+  public findItemByContext(context: NavigationItem['context']) {
+    return this.findItem((item) => item.context === context);
+  }
+
+  /**
+   * Whether the page may reload by itself now, once in `interval` at most: the time it does is kept under `key` in the
+   * tab's session. A tab that keeps no time never does - a reload that does not help would come round for good
+   */
+  public takeReloadTurn(key: string, interval: number) {
+    try {
+      const now = Date.now();
+      const reloadedAt = +window.sessionStorage.getItem(key) || 0;
+      // * a time ahead of the clock (set back since) counts as just now
+      if(now - reloadedAt < interval) {
+        return false;
+      }
+
+      window.sessionStorage.setItem(key, '' + now);
+      return true;
+    } catch(err) {
+      return false;
+    }
+  }
+
   public reload(urlOrRemoveHash?: boolean | URL) {
     this.spliceItems(0, Infinity); // * clear the stack
     if(typeof(urlOrRemoveHash) === 'boolean') {
       urlOrRemoveHash && this.overrideHash();
     } else {
       this.modifyHistoryFromEvent(() => {
-        this.replaceState(urlOrRemoveHash);
+        return this.replaceState(urlOrRemoveHash);
       });
     }
     this.modifyHistoryFromEvent(() => {
@@ -550,7 +597,7 @@ export class AppNavigationController {
 
     this.currentHash = this.overriddenHash = url.hash;
     this.modifyHistoryFromEvent(() => {
-      this.replaceState(url);
+      return this.replaceState(url);
     });
   }
 

@@ -29,9 +29,9 @@ import bytesToHex from '@helpers/bytes/bytesToHex';
 import bytesFromHex from '@helpers/bytes/bytesFromHex';
 import base64ToBytes from '@helpers/string/base64ToBytes';
 import {randomLong} from '@helpers/random';
-import {toFriendlyTonAddress} from '@lib/wallet/tonAddress';
-import {getGramTransferFailure, GramTransferDraftContent, isDefiniteTransferRefusal} from '@lib/wallet/transferMessages';
-import WalletVault, {WalletCustodyRecord, WalletPendingRotation, WalletVaultLockedError} from '@lib/wallet/vault';
+import {formatTonAddress, parseTonAddress, toFriendlyTonAddress} from '@lib/wallet/tonAddress';
+import {canonicalTonAddress, getGramTransferFailure, GramTransferDraftContent, isDefiniteTransferRefusal} from '@lib/wallet/transferMessages';
+import WalletVault, {createWalletJournalStore, WalletCustodyRecord, WalletPendingRotation, WalletVaultLockedError, withTabsLock} from '@lib/wallet/vault';
 import {
   breakRotationSignature,
   emulateTraceRequest,
@@ -49,8 +49,10 @@ import {
   WalletRotationVerdict
 } from '@lib/wallet/rotation';
 import pause from '@helpers/schedulers/pause';
+import noop from '@helpers/noop';
+import {getAppWindow, onAppWindowChange, setAppWindowTimeout} from '@helpers/appWindow';
 import createSerializedQueue from '@helpers/createSerializedQueue';
-import {setWalletSubmission, TONCENTER_BASE_URL, WalletStatuslessHostImpl, WalletSubmission, WalletSubmissionAnswer} from '@lib/wallet/engineHost';
+import {TONCENTER_BASE_URL, WalletStatuslessHostImpl, WalletSubmission, WalletSubmissionAnswer} from '@lib/wallet/engineHost';
 import {encryptedCommentFeeBody, serverCommentBody} from '@lib/wallet/commentBody';
 import type {WalletAddressFunds} from '@lib/wallet/addressFunds';
 import bigInt from 'big-integer';
@@ -71,6 +73,117 @@ export function loadWalletEngine() {
     enginePromise = undefined;
     throw err;
   });
+}
+
+/** not sooner, ms: what asked for it (a window) opens first */
+const ENGINE_WARM_DELAY = 600;
+/** then once the page is idle, or this much later, ms: a page that is never idle loads it anyway */
+const ENGINE_WARM_TIMEOUT = 3000;
+
+/**
+ * `run` once what asked for it has opened and the page is idle, and the app's window is seen: a hidden tab loads
+ * nothing it may never show. All of it on the window the app is in (Document PiP has timers of its own, and the tab
+ * under it may be hidden and slowed); the app moving to another window looks again there. What it returns calls it
+ * off before then
+ */
+function whenWarmable(run: () => void): () => void {
+  let waiting = true, unlistenSight: () => void;
+  // * calls off what waits, on the window it waits on
+  let cancelScheduled = noop;
+  const unschedule = () => {
+    cancelScheduled();
+    cancelScheduled = noop;
+  };
+
+  const whenIdle = () => {
+    unschedule();
+    const win = getAppWindow();
+    if(!win.requestIdleCallback) return start();
+    const idle = win.requestIdleCallback(start, {timeout: ENGINE_WARM_TIMEOUT});
+    cancelScheduled = () => win.cancelIdleCallback?.(idle);
+  };
+
+  // * the delay's rest, then the page's idle time, on the window the app is in now
+  const deadline = Date.now() + ENGINE_WARM_DELAY;
+  const wait = () => {
+    unschedule();
+    const rest = deadline - Date.now();
+    if(rest > 0) cancelScheduled = setAppWindowTimeout(whenIdle, rest);
+    else whenIdle();
+  };
+
+  // * seen, or the app moved to another window, whose document may be seen without a word to this one
+  const lookAgain = () => {
+    unlistenSight?.();
+    unlistenSight = undefined;
+    wait();
+  };
+
+  // * one subscription for the whole wait: one made anew from within a change would be called by that change again
+  const offWindow = onAppWindowChange(lookAgain);
+
+  const stopWaiting = () => {
+    unschedule();
+    unlistenSight?.();
+    unlistenSight = undefined;
+    offWindow();
+  };
+
+  function start() {
+    cancelScheduled = noop;
+    if(!waiting) return;
+    const doc = getAppWindow().document;
+    if(doc.visibilityState === 'hidden') {
+      const onVisibility = () => doc.visibilityState !== 'hidden' && lookAgain();
+      doc.addEventListener('visibilitychange', onVisibility);
+      unlistenSight = () => doc.removeEventListener('visibilitychange', onVisibility);
+      return;
+    }
+
+    waiting = false;
+    stopWaiting();
+    run();
+  }
+
+  wait();
+  return () => {
+    if(!waiting) return;
+    waiting = false;
+    stopWaiting();
+  };
+}
+
+/** the engine's warm-up while it waits, and how many of what asked for it are still open */
+let engineWarm: {holders: number, cancel: () => void};
+
+/**
+ * Loads the engine ahead of a step near enough to need it — the wallet window open, a transfer's details, a private
+ * comment this device can open — after what asked for it has opened and once the page is idle: the load holds the
+ * page for a moment (the WebAssembly is compiled on it) and keeps some 30 MB, so it is never asked for on mere sight
+ * of the wallet. What it returns lets go of it: the load is called off if all of what asked for it let go before it
+ * started (closed). `load`: what loads it along with what is made of it (a client), warmed on its own, even with the
+ * engine there already
+ */
+export function warmWalletEngine(load?: () => Promise<unknown>): () => void {
+  if(load) return whenWarmable(() => load().catch(noop));
+  if(enginePromise) return noop;
+  const warm = engineWarm ??= {
+    holders: 0,
+    cancel: whenWarmable(() => {
+      engineWarm = undefined;
+      loadWalletEngine().catch(noop);
+    })
+  };
+  ++warm.holders;
+  let held = true;
+  return () => {
+    if(!held) return;
+    held = false;
+    if(engineWarm === warm && !--warm.holders) {
+      warm.cancel();
+      engineWarm = undefined;
+    }
+  };
 }
 
 /**
@@ -209,6 +322,8 @@ const PREVIEW_RECORD_ID = 'public-key-only';
 /** the domain of the challenge a wallet's ownership is proven with (iOS: WalletOperations) */
 const OWNERSHIP_PROOF_DOMAIN = 'telegram.org';
 const SEND_VALIDITY_SECONDS = 300;
+/** a deadline from outside — a link's, an app's — holds on the chain, never longer than any transfer of the wallet */
+const capDeadline = (deadline: number, now: number) => Math.min(deadline, now + SEND_VALIDITY_SECONDS);
 /** the emulation's refusal of an external message whose seqno is stale: exit code 133, however the engine words it */
 const PREVIEW_SEQNO_LAG_REGEXP = /(?:not accepted|NotAccepted)[^]*\b133\b(?!\.\d)/i;
 const PREVIEW_SEQNO_RETRY_DELAY = 1e3;
@@ -240,20 +355,6 @@ type PreparedRotation = {
 };
 
 const sessions: Map<UserId, WalletSession> = new Map();
-
-/**
- * Runs `task` holding the Web Lock `name`, which every tab of the origin shares; a tab that closes lets it go.
- * `ifAvailable`: when another holder has it, `task` does not run and nothing comes back. Without the Locks API the task
- * runs as it is.
- */
-export function withTabsLock<T>(name: string, ifAvailable: boolean, task: () => Promise<T>): Promise<T | undefined> {
-  const locks = typeof(navigator) !== 'undefined' ? navigator.locks : undefined;
-  if(!locks) {
-    return task();
-  }
-
-  return locks.request(name, {ifAvailable}, (lock) => lock ? task() : undefined);
-}
 
 /**
  * The key the server gives for a Telegram recipient, when it still derives their address: it spares the engine the
@@ -299,7 +400,9 @@ export default class WalletSession {
   private lifecycle: Promise<WalletLifecycle>;
   /** its own host: a client numbers its requests from the start, and a closed one's late answers stay its own */
   private client: {key: string, promise: Promise<WalletClient>, host: WalletStatuslessHostImpl};
-  private clientQueue: Promise<unknown> = Promise.resolve();
+  /** the transfer this account has in flight: its engine clients' hosts route their broadcast by it */
+  private submission: WalletSubmission;
+  private clientQueue = createSerializedQueue();
   private sending: boolean;
   /** settles once the transfer `sending` stands for is done, either way */
   private sendSettled: Promise<void>;
@@ -372,7 +475,8 @@ export default class WalletSession {
         },
         delete: (secretRef) => this.vault.deleteSecret(secretRef.value)
       },
-      journal: new engine.IndexedDbJournalStore('tweb-wallet-journal')
+      // * the engine's own journal store, with what it keeps sealed under the passcode as the vault's records are
+      journal: createWalletJournalStore()
     });
   }
 
@@ -397,25 +501,43 @@ export default class WalletSession {
    * One client at a time: calls are queued, so two concurrent ones never build two clients for the same key.
    */
   public getClient(status: WalletStatus): Promise<WalletClient> {
-    const promise = this.clientQueue.then(() => this.getClientUnqueued(status));
-    this.clientQueue = promise.catch(() => {});
-    return promise;
+    return this.clientQueue.enqueue(() => this.getClientUnqueued(status));
   }
 
-  private async getClientUnqueued(status: WalletStatus): Promise<WalletClient> {
+  /**
+   * The client a step will want, made ahead of it (a comment's, before its press), in the same queue: only of a record
+   * with nothing to settle (nothing is settled here, see `getMatchingRecord`'s `onlyLook`), never in place of another
+   * client in use, and only while it is still `wanted` (its account session not left) after each wait. Nothing
+   * otherwise
+   */
+  public prepareClient(status: WalletStatus, wanted: () => boolean): Promise<WalletClient | undefined> {
+    return this.clientQueue.enqueue(() => this.getClientUnqueued(status, wanted));
+  }
+
+  /** `wanted`: made ahead of its step (prepareClient), and only while that still wants it */
+  private async getClientUnqueued(status: WalletStatus, wanted?: () => boolean): Promise<WalletClient> {
+    const ahead = !!wanted;
     const state = status.state;
     if(!state) {
+      if(ahead) return;
       throw walletError('WALLET_NOT_READY');
     }
 
-    const record = await this.getMatchingRecord(status);
+    if(ahead && !wanted()) return;
+    const record = await this.getMatchingRecord(status, ahead);
     const key = record ? 'record:' + record.recordId : 'preview:' + state.address + ':' + bytesToHex(state.public_key);
+    if(ahead && (!wanted() || !record || (this.client && this.client.key !== key))) {
+      return;
+    }
+
     if(this.client?.key === key) {
       return this.client.promise;
     }
 
     const previous = this.client;
     const engine = await this.getEngine();
+    // * the engine is the page's, kept; the client is the account's
+    if(ahead && !wanted()) return;
     const config: WalletClientConfig = {
       recordId: record ? record.recordId : PREVIEW_RECORD_ID,
       address: record ? record.address : state.address,
@@ -431,15 +553,25 @@ export default class WalletSession {
       }
     };
 
-    const host = new WalletStatuslessHostImpl(this.managers);
-    const promise = this.getPlatformHost().then((platformHost) => {
+    const host = new WalletStatuslessHostImpl(this.managers, () => this.submission);
+    const create = (platformHost: Awaited<ReturnType<WalletSession['getPlatformHost']>>) => {
       return engine.WalletClient.createStatusless(config, {
         platformHost,
         statuslessHost: host
       });
-    });
+    };
 
-    this.client = {key, promise, host};
+    let promise: Promise<WalletClient>;
+    if(ahead) {
+      // * nothing is made for an account the tab has left meanwhile
+      const platformHost = await this.getPlatformHost();
+      if(!wanted()) return;
+      promise = create(platformHost);
+    } else {
+      promise = this.getPlatformHost().then(create);
+    }
+
+    const made = this.client = {key, promise, host};
     promise.catch(() => {
       if(this.client?.promise === promise) {
         this.client = undefined;
@@ -447,7 +579,13 @@ export default class WalletSession {
     });
 
     closeClient(previous);
-    return promise;
+    if(!ahead) return promise;
+
+    // * nor kept, when the account is left while it is made
+    const client = await promise;
+    if(wanted()) return client;
+    if(this.client === made) this.client = undefined;
+    closeClient(made);
   }
 
   public close() {
@@ -505,12 +643,13 @@ export default class WalletSession {
   /**
    * The local key, if it is the key of the wallet the server serves now: same address, and the signing key
    * the server knows as current — or the one this device's confirmed key update installed, until the server
-   * catches up. A pending update is settled on the way (see `reconcileRotation`).
+   * catches up. A pending update is settled on the way (see `reconcileRotation`); `onlyLook`: nothing is settled, and
+   * a record with an update to settle (pending, or the server's key awaited) answers nothing
    */
-  public async getMatchingRecord(status: WalletStatus) {
+  public async getMatchingRecord(status: WalletStatus, onlyLook?: boolean) {
     const state = status.state;
     let record = await this.vault.getCustody();
-    if(!state || !record) {
+    if(!state || !record || (onlyLook && (record.pendingRotation || record.awaitingServerKey))) {
       return;
     }
 
@@ -518,7 +657,7 @@ export default class WalletSession {
       return;
     }
 
-    record = await this.reconcileRotation(record, status);
+    if(!onlyLook) record = await this.reconcileRotation(record, status);
     if(!isRecordSigningFor(record, bytesToHex(state.public_key))) {
       return;
     }
@@ -528,6 +667,14 @@ export default class WalletSession {
     }
 
     return record;
+  }
+
+  /**
+   * Whether this device holds the key of the wallet `status` is of, with nothing to settle first (no key update pending
+   * or awaited): read only, for what is made ahead of a step (a comment's client). Settling is the step's own
+   */
+  public async holdsSettledKey(status: WalletStatus) {
+    return status.presence === 'ready' && !!(await this.getMatchingRecord(status, true));
   }
 
   public async getDeviceMode(status: WalletStatus): Promise<WalletDeviceMode> {
@@ -551,6 +698,13 @@ export default class WalletSession {
       return true;
     }
 
+    // * the forms plain arithmetic reads (tonAddress.ts) are compared without the engine: it is megabytes of
+    // * WebAssembly, and the window asks this as it opens
+    const canonicalA = canonicalTonAddress(a), canonicalB = canonicalTonAddress(b);
+    if(canonicalA && canonicalB) {
+      return canonicalA === canonicalB;
+    }
+
     const engine = await this.getEngine();
     try {
       const [rawA, rawB] = await Promise.all([
@@ -572,6 +726,13 @@ export default class WalletSession {
   }
 
   public async friendlyAddress(address: string, bounceable = false) {
+    // * as the comparison above: the engine only for a form plain arithmetic does not read — a window opening, or a
+    // * send from a chat, must not wait for it to load
+    const parts = parseTonAddress(address);
+    if(parts) {
+      return formatTonAddress({...parts, bounceable, testnet: false});
+    }
+
     const engine = await this.getEngine();
     return engine.convertTonAddress(address, {kind: 'userFriendly', bounceable, testnet: false});
   }
@@ -1330,7 +1491,7 @@ export default class WalletSession {
     let verdict: WalletRotationVerdict | 'pending' = 'wait';
     try {
       // * an update is no transfer: it reaches the chain through the provider proxy, never `wallet.sendTransfer`
-      setWalletSubmission(undefined);
+      this.submission = undefined;
       const result = await client.sendBoc({
         operationId: pending.operationId,
         signedBoc: prepared.signedBoc,
@@ -1677,7 +1838,7 @@ export default class WalletSession {
         throw walletError('WALLET_LINK_EXPIRED');
       }
 
-      expiration = {kind: 'exact', unixTimestamp: Math.min(params.expiresAt, now + SEND_VALIDITY_SECONDS)};
+      expiration = {kind: 'exact', unixTimestamp: capDeadline(params.expiresAt, now)};
     }
 
     return {
@@ -1811,7 +1972,7 @@ export default class WalletSession {
       const draftRandomId = () => submission.rpcStarted && submission.draft ? submission.randomId : undefined;
       try {
         // * only the broadcast is routed by it, and the engine signs everything before that
-        setWalletSubmission(submission);
+        this.submission = submission;
         result = await sign(client, submission);
       } catch(err) {
         // * the server took it: whatever the engine thinks afterwards, the money moved
@@ -1836,7 +1997,7 @@ export default class WalletSession {
 
       return {result, answer, draftRandomId: draftRandomId()};
     } finally {
-      setWalletSubmission(undefined);
+      this.submission = undefined;
       this.sending = false;
       settle();
     }
@@ -2020,6 +2181,17 @@ export default class WalletSession {
       await Promise.race([this.sendSettled, pause(left * 1000)]);
     }
 
-    return this.submit(status, operationId, {}, (client) => client.send({operationId, intent}));
+    // * the app's deadline holds on the chain as a link's does: a transfer whose submission ended without a clear answer
+    // * holds the next ones until it can no longer land. Read once the turn is this transfer's: a wait before would
+    // * let another one take it
+    return this.submit(status, operationId, {}, async(client) => {
+      const expiration = intent.expiration;
+      if(expiration.kind === 'exact') {
+        const now = await this.managers.timeManager.getServerTime();
+        intent = {...intent, expiration: {kind: 'exact', unixTimestamp: capDeadline(expiration.unixTimestamp, now)}};
+      }
+
+      return client.send({operationId, intent});
+    });
   }
 }

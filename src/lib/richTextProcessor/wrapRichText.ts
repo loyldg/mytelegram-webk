@@ -1,4 +1,4 @@
-import {SITE_HASHTAGS} from '.';
+import {BLANK_CHARACTER_REG_EXP, INVISIBLE_CHARACTER_REG_EXP, SITE_HASHTAGS} from '.';
 import buildURLHash from '@helpers/buildURLHash';
 import copy from '@helpers/object/copy';
 import encodeEntities from '@helpers/string/encodeEntities';
@@ -7,7 +7,7 @@ import encodeSpoiler from '@lib/richTextProcessor/encodeSpoiler';
 import parseEntities from '@lib/richTextProcessor/parseEntities';
 import setBlankToAnchor from '@lib/richTextProcessor/setBlankToAnchor';
 import setExternalToAnchor, {getElectronHelpers} from '@helpers/electronHelpers';
-import wrapUrl from '@lib/richTextProcessor/wrapUrl';
+import wrapUrl, {UNDRAWN_TEXT_ANCHOR_ATTRIBUTE} from '@lib/richTextProcessor/wrapUrl';
 import {getEmojiImageUrl, isEmojiNative} from '@lib/richTextProcessor/emojiImage';
 import {CLICK_EVENT_NAME} from '@helpers/dom/clickEvent';
 import IS_CUSTOM_EMOJI_SUPPORTED from '@environment/customEmojiSupport';
@@ -35,6 +35,7 @@ import filterDisabledEntities, {markMessageLinkEntity} from '@lib/richTextProces
 import {RICH_TEXT_BUTTON_SELECTOR, setRichTextButton} from '@lib/richTextProcessor/richTextButtons';
 import {TEXT_LINK_ATTRIBUTE} from '@helpers/dom/linkPress';
 import type {Middleware} from '@helpers/middleware';
+import replaceNonNumber from '@helpers/string/replaceNonNumber';
 
 export type WrapRichTextOptions = Partial<{
   entities: MessageEntity[],
@@ -104,6 +105,44 @@ const ENTITY_DIRECTIONS: {[type in MessageEntity['_']]?: 'ltr' | 'auto'} = {
   messageEntityHashtag: 'auto'
 };
 
+// a custom emoji (and a rich text's picture) is drawn as an image, its text only standing for it; a
+// spoiler's text is drawn hidden; an inline button's is the label of a control of its own, drawn and pressed as
+// that button, not as the link around it (the link a link button carries is inside the button, not around it)
+const UNDRAWN_TEXT_ENTITY_TYPES: ReadonlySet<MessageEntity['_']> = new Set([
+  'messageEntityCustomEmoji',
+  'messageEntitySpoiler',
+  'messageEntityRichButton'
+]);
+
+/** A formatted date with a format is drawn as the date (a weekday, a time, "1 month ago") in place of its text. */
+function isFormattedDateDrawn(entity: MessageEntity.messageEntityFormattedDate) {
+  return !!Object.keys(entity.pFlags).length;
+}
+
+/**
+ * Whether some of the text of the entity at `index` (ending at `end`) is not drawn as itself: a link made
+ * of that text goes somewhere else than it reads. What is inside an entity follows it in the sorted list.
+ */
+function hasUndrawnText(entities: MessageEntity[], index: number, end: number) {
+  for(let i = index + 1; i < entities.length && entities[i].offset < end; ++i) {
+    const entity = entities[i];
+    if(UNDRAWN_TEXT_ENTITY_TYPES.has(entity._) || (entity._ === 'messageEntityFormattedDate' && isFormattedDateDrawn(entity))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Whether the entity at `index` (ending at `end`) is drawn as its text `text` reads: nothing inside it is drawn as
+ * something else, and none of its characters is one a text is not drawn as (`characters`: the invisible ones, or
+ * blank space too where the text is an address).
+ */
+function isDrawnAsItself(entities: MessageEntity[], index: number, end: number, text: string, characters = INVISIBLE_CHARACTER_REG_EXP) {
+  return !hasUndrawnText(entities, index, end) && !characters.test(text);
+}
+
 function createMarkupFormatting(formatting: string, element = document.createElement('span')) {
   const str = 'markup-' + formatting;
   element.style.fontFamily = str;
@@ -156,6 +195,20 @@ export function makeQuoteCollapsable(element: HTMLElement) {
 /**
  * * Expecting correctly sorted nested entities (RichTextProcessor.sortEntities)
  */
+/**
+ * A text spoiler that never opens in place (`noTextFormat`: a chat list's, a reply's): dust drawn over the lines
+ * `content` takes, `content` itself hidden by the caller. The dust's colour is `textColor`, or the text's
+ */
+export function createBluffTextSpoiler(content: Node[], textColor?: WrapRichTextOptions['textColor']) {
+  const element = document.createElement('span');
+  element.className = 'bluff-spoiler';
+  const canvas = document.createElement('canvas');
+  canvas.className = 'bluff-spoiler-canvas';
+  element.append(...content, canvas);
+  DotRenderer.attachBluffTextSpoilerTarget(element, textColor);
+  return element;
+}
+
 export default function wrapRichText(text: string, options: WrapRichTextOptions = {}) {
   const fragment = document.createDocumentFragment();
   if(!text) {
@@ -177,6 +230,13 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
     text
   };
 
+  // * a link that is not to what it reads shows where it goes before it goes there (not in a draft, nor where told not to)
+  const askBeforeOpening = (element: HTMLElement, masked: boolean) => {
+    if(masked && !options.passMaskedLinks && !options.wrappingDraft) {
+      element.setAttribute('onclick', 'showMaskedAlert(this)');
+    }
+  };
+
   const wrapSomething = (wrapElement: HTMLElement, noFiller?: boolean) => {
     const element = document.createElement('span');
     // element.append(BOM, a, BOM);
@@ -187,7 +247,7 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
     element.classList.add('input-something');
     element.append(/* BOM,  */wrapElement);
 
-    (lastElement || fragment).append(element);
+    fragment.append(element);
 
     wrapElement.classList.add('input-selectable');
     // if(wrapElement instanceof HTMLImageElement) {
@@ -227,7 +287,6 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
 
   const textLength = nasty.text.length;
   const length = entities.length;
-  let lastElement: HTMLElement | DocumentFragment;
   for(; nasty.i < length; ++nasty.i) {
     let entity = entities[nasty.i];
 
@@ -251,17 +310,13 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
 
     const startOffset = entity.offset;
     const endOffset = startOffset + entity.length;
-    const endPartOffset = Math.min(endOffset, nextEntity?.offset ?? 0xFFFF);
+    const endPartOffset = Math.min(endOffset, nextEntity?.offset ?? endOffset);
     const fullEntityText = nasty.text.slice(startOffset, endOffset);
     const sliced = nasty.text.slice(startOffset, endPartOffset);
     let partText = sliced;
 
     if(nasty.usedLength < startOffset) {
-      (lastElement || fragment).append(nasty.text.slice(nasty.usedLength, startOffset));
-    }
-
-    if(lastElement) {
-      lastElement = fragment;
+      fragment.append(nasty.text.slice(nasty.usedLength, startOffset));
     }
 
     nasty.usedLength = endPartOffset;
@@ -269,7 +324,10 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
     let element: HTMLElement,
       property: 'alt',
       usedText = false,
-      processingBlockElement = false;
+      processingBlockElement = false,
+      direction = ENTITY_DIRECTIONS[entity._],
+      // * set to `dir="auto"` once its content is in: see setInnerHTML
+      directedAfterContent: HTMLElement;
     switch(entity._) {
       case 'messageEntityBold': {
         if(!options.noTextFormat) {
@@ -467,6 +525,9 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
           element = document.createElement('a');
           element.classList.add('phone-url');
           (element as HTMLAnchorElement).href = encodeEntities('tel:' + target);
+          // a rich text's phone has a number of its own: one that is not the number it reads asks first,
+          // showing the one it calls, as a link that is not its text does
+          askBeforeOpening(element, replaceNonNumber(target) !== replaceNonNumber(fullEntityText) || !isDrawnAsItself(entities, nasty.i, endOffset, fullEntityText));
         }
         break;
       }
@@ -505,7 +566,8 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
 
       case 'messageEntityBotCommand': {
         // if(!(options.noLinks || options.noCommands || contextExternal)/*  && !entity.unsafe */) {
-        if(!options.noLinks && passEntities[entity._]) {
+        // * a press sends the command in the user's name: never one that is not the text it shows
+        if(!options.noLinks && passEntities[entity._] && isDrawnAsItself(entities, nasty.i, endOffset, fullEntityText)) {
           let command = fullEntityText.slice(1);
           let bot: string | boolean;
           let atPos: number;
@@ -679,12 +741,28 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
             }
 
             // a host the server vouches for opens at once, whatever text it hides under
-            if(url !== fullEntityText && !isMaskedUrlTrusted(url)) {
-              masked = true;
+            if(url !== fullEntityText) {
+              masked = !isMaskedUrlTrusted(url);
+            } else {
+              // the text is the address: it is not what it reads if the host is spelled with look-alike letters
+              masked = isSuspiciousUrl(url);
+            }
+
+            // * one that reads as its address is isolated left to right as a plain link is: the direction of the text
+            // * around it does not turn the address around
+            if(url === fullEntityText) {
+              direction = ENTITY_DIRECTIONS.messageEntityUrl;
             }
           } else {
             masked = isSuspiciousUrl(url);
             // inner = encodeEntities(replaceUrlEncodings(entityText));
+          }
+
+          // * the address is the text, but not all of the text is drawn as such: what it reads is not where it goes. A
+          // * link with a handler of its own asks by its anchor (addAnchorListener), whatever host the server vouches for
+          const drawnAsItself = isDrawnAsItself(entities, nasty.i, endOffset, fullEntityText, BLANK_CHARACTER_REG_EXP);
+          if(!masked && !drawnAsItself && !isMaskedUrlTrusted(url)) {
+            masked = true;
           }
 
           const currentContext = !!onclick;
@@ -713,6 +791,10 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
           if(onclick) {
             element.setAttribute('onclick', onclick + '(this)');
           }
+
+          if(!drawnAsItself) {
+            element.setAttribute(UNDRAWN_TEXT_ANCHOR_ATTRIBUTE, '');
+          }
         }
 
         break;
@@ -724,6 +806,8 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
           element = document.createElement('a');
           (element as HTMLAnchorElement).href = encodeEntities('mailto:' + target);
           setBlankToAnchor(element as HTMLAnchorElement);
+          // a rich text's email has an address of its own: as with a phone, another than it reads asks first
+          askBeforeOpening(element, target.trim().toLowerCase() !== fullEntityText.trim().toLowerCase() || !isDrawnAsItself(entities, nasty.i, endOffset, fullEntityText.trim(), BLANK_CHARACTER_REG_EXP));
         }
 
         break;
@@ -761,7 +845,8 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
 
       case 'messageEntityMention': {
         // const contextUrl = !options.noLinks && siteMentions[contextSite];
-        if(!options.noLinks) {
+        // * a username is letters it reads: one partly drawn as an image or hidden is not the one it shows
+        if(!options.noLinks && isDrawnAsItself(entities, nasty.i, endOffset, fullEntityText)) {
           const username = fullEntityText.slice(1);
 
           element = wrapTelegramUrlToAnchor('t.me/' + username);
@@ -790,21 +875,13 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
           }
 
           if(!IS_FIREFOX) { // Firefox has very poor performance when drawing on canvas
-            element = document.createElement('span');
-            element.className = 'bluff-spoiler';
-            element.append(...partText.split('').map((encodedLetter) => {
+            element = createBluffTextSpoiler(partText.split('').map((encodedLetter) => {
               const letter = document.createElement('span');
               letter.className = 'bluff-spoiler-letter';
               letter.textContent = encodedLetter;
               return letter;
-            }));
-
-            const canvas = document.createElement('canvas');
-            canvas.className = 'bluff-spoiler-canvas';
-            element.append(canvas);
+            }), options.textColor);
             fragment.append(element);
-
-            DotRenderer.attachBluffTextSpoilerTarget(element, options.textColor);
 
             usedText = true;
           }
@@ -865,7 +942,7 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
 
         ENTITY_ELEMENT_MAP.set(element, entity);
 
-        if(Object.keys(entity.pFlags).length && !options.wrappingDraft) {
+        if(isFormattedDateDrawn(entity) && !options.wrappingDraft) {
           usedText = true;
           element.dataset.originalText = fullEntityText;
           // a text node of its own, set anew: a relative date ticks while its menu may have lit it, and
@@ -877,6 +954,15 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
             textNode.data = text;
           };
           if(entity.pFlags.relative) {
+            const updateRelativeText = (now: number) => {
+              const result = formatRelativeTime(entity.date, now);
+              updateText(I18n.format(result.key, true, result.args));
+              return result.updateInterval;
+            };
+
+            // * drawn at once: an effect made while another one runs comes after it, and by then the fragment is
+            // * normalized, an empty text node gone from it
+            updateRelativeText(tsNow(true));
             if(options.middleware) {
               const dispose = createRoot((dispose) => {
                 const [now, setNow] = createSignal(tsNow(true));
@@ -890,9 +976,7 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
                 };
 
                 createEffect(() => {
-                  const result = formatRelativeTime(entity.date, now());
-                  updateText(I18n.format(result.key, true, result.args));
-                  scheduleUpdate(result.updateInterval);
+                  scheduleUpdate(updateRelativeText(now()));
                 });
 
                 onCleanup(() => clearTimeout(timerId));
@@ -900,9 +984,6 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
               });
 
               options.middleware.onClean(dispose!);
-            } else {
-              const result = formatRelativeTime(entity.date, tsNow(true));
-              updateText(I18n.format(result.key, true, result.args));
             }
           } else {
             // Static formatted date/time
@@ -930,7 +1011,9 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
           element.classList.add('quote', 'quote-block');
 
           // * ? because of layer migration
-          if(entity.pFlags?.collapsed/*  || true */) {
+          // * a host with no middleware has nothing to take the resize observer down, and no click on the quote to open
+          // * it: the quote is drawn in full
+          if(entity.pFlags?.collapsed && options.middleware/*  || true */) {
             const dispose = makeQuoteCollapsable(element);
             options.middleware.onClean(dispose);
           }
@@ -942,7 +1025,7 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
           'quote-like-icon',
           'input-collapsible-quote'
         );
-        setDirection(element);
+        directedAfterContent = element;
 
         processingBlockElement = true;
         break;
@@ -977,8 +1060,8 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
 
     if(element) markMessageLinkEntity(element, entity);
 
-    if(element && !options.wrappingDraft && ENTITY_DIRECTIONS[entity._]) {
-      element.dir = ENTITY_DIRECTIONS[entity._];
+    if(element && !options.wrappingDraft && direction) {
+      element.dir = direction;
     }
 
     if(processingBlockElement) {
@@ -1059,7 +1142,7 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
     }
 
     if(element && !element.parentNode) {
-      (lastElement || fragment).append(element);
+      fragment.append(element);
     }
 
     while(nextEntity && nextEntity.offset < endOffset) {
@@ -1083,12 +1166,12 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
         nasty.usedLength = endOffset;
       }
 
-      lastElement = fragment;
       nasty.lastEntity = undefined;
-    } else if(entity.length > partText.length && element) {
-      lastElement = element;
-    } else {
-      lastElement = fragment;
+    }
+    // * else an entity inside ran past this one's end, and the text after it is drawn after this one: it is not its own
+
+    if(directedAfterContent) {
+      setDirection(directedAfterContent);
     }
 
     if(options.voodoo) {
@@ -1101,7 +1184,7 @@ export default function wrapRichText(text: string, options: WrapRichTextOptions 
   }
 
   if(nasty.usedLength < textLength) {
-    (lastElement || fragment).append(nasty.text.slice(nasty.usedLength));
+    fragment.append(nasty.text.slice(nasty.usedLength));
   }
 
   if(options.richButtonCustomEmojiRenderer && !options.wrappingDraft && customEmojis.size) {

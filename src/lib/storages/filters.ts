@@ -1,4 +1,4 @@
-import type {DialogFilter, InputChatlist, Update, Updates} from '@layer';
+import type {DialogFilter, InputChatlist, InputPeer, MessagesDialogFilters, Update, Updates} from '@layer';
 import type {Dialog} from '@appManagers/appMessagesManager';
 import type {AnyDialog} from '@lib/storages/dialogs';
 import forEachReverse from '@helpers/array/forEachReverse';
@@ -49,7 +49,18 @@ export default class FiltersStorage extends AppManager {
    * `undefined` until the server has been asked once
    */
   private tagsEnabled: boolean;
-  private tagsEnabledRequested: boolean;
+  private filtersSynced: boolean;
+  // * the folders the state keeps, put in place: what the server answers goes over them, never under
+  private stateLoaded: Promise<void>;
+  // * edits of folders on their way, and every change of what the server answers for them that has been seen - a
+  // * folder saved, an update of the folders (whether this client has the folder or not), the tags' switch set, an
+  // * edit starting or done: an answer asked for before one may carry the folders as they were, and is not taken
+  private editsInFlight = 0;
+  private changesSeen = 0;
+  private syncAfterEdits: boolean;
+  // * the ids of folders on their way to the server: a folder is kept once the server has taken it, and one made
+  // * meanwhile would take the same id - and overwrite the first one there
+  private creatingFilterIds = new Set<number>();
 
   protected after() {
     this.clear(true);
@@ -86,12 +97,7 @@ export default class FiltersStorage extends AppManager {
       this.onUpdateDialogFilters({_: 'updateDialogFilters'});
     });
 
-    // * the folders come from the state, the switch only from the server - it is asked once a session
-    this.rootScope.addEventListener('user_auth', () => {
-      this.requestTagsEnabled();
-    });
-
-    return this.appStateManager.getState().then((state) => {
+    return this.stateLoaded = this.appStateManager.getState().then((state) => {
       this.tagsEnabled = state.filtersTagsEnabled;
       const filtersArr = this.prependFilters(state.filtersArr);
       filtersArr.map((filter) => {
@@ -153,7 +159,7 @@ export default class FiltersStorage extends AppManager {
       this.filtersArr = [];
       this.reloadedPeerIds = new Set();
       this.tagsEnabled = undefined;
-      this.tagsEnabledRequested = false;
+      this.filtersSynced = false;
 
       this.localFilters = {};
       for(const filterId of REAL_FOLDERS) {
@@ -165,6 +171,8 @@ export default class FiltersStorage extends AppManager {
   };
 
   private onUpdateDialogFilter = (update: Update.updateDialogFilter) => {
+    // * the server's folders changed, a folder this client never had included
+    ++this.changesSeen;
     if(update.filter) {
       this.saveDialogFilter(update.filter as any);
     } else if(this.filters[update.id]) { // Папка удалена
@@ -179,10 +187,18 @@ export default class FiltersStorage extends AppManager {
 
   private onUpdateDialogFilters = (update: Update.updateDialogFilters) => {
     // console.warn('updateDialogFilters', update);
+    ++this.changesSeen;
+    this.reloadDialogFilters();
+  };
 
+  /**
+   * The server's folders in place of the ones kept: those it no longer has go, and its order is taken.
+   * `fetched`: its answer, when it is at hand already
+   */
+  private reloadDialogFilters(fetched?: MessagesDialogFilters) {
     const oldFilters = copy(this.filters);
 
-    this.getDialogFilters(true).then((filters) => {
+    return this.getDialogFilters(true, fetched).then((filters) => {
       for(const _filterId in oldFilters) {
         const filterId = +_filterId;
         if(!filters.find((filter) => filter.id === filterId)) { // * deleted
@@ -192,10 +208,18 @@ export default class FiltersStorage extends AppManager {
 
       this.onUpdateDialogFilterOrder({_: 'updateDialogFilterOrder', order: filters.map((filter) => filter.id)});
     });
-  };
+  }
 
   private onUpdateDialogFilterOrder = (update: Update.updateDialogFilterOrder) => {
     // console.log('updateDialogFilterOrder', update);
+    ++this.changesSeen;
+
+    // * an order naming a folder this client does not have (an updateDialogFilter missed - it has no pts) is
+    // * not this client's list any more: the folders are asked for again, as tdesktop does (applyOrder -> load)
+    if(update.order.some((filterId) => !this.filters[filterId])) {
+      this.onUpdateDialogFilters({_: 'updateDialogFilters'});
+      return;
+    }
 
     const order = update.order.slice();
     if(!order.includes(FOLDER_ID_ARCHIVE)) {
@@ -388,31 +412,48 @@ export default class FiltersStorage extends AppManager {
    * in the order they were selected in.
    */
   public async toggleDialogsPin(filterId: number, peerIds: PeerId[], pinned: boolean) {
+    const folder = this.filters[filterId];
+    if(!folder) {
+      throw makeError('PINNED_DIALOGS_CHANGED');
+    }
+
+    const limit = pinned ? await this.apiManager.getLimit('folderPeers') : 0;
+    // after the limit is known: the folder may have been edited while the app config was loading
     const filter = this.filters[filterId];
-    if(!filter) {
+    if(filter !== folder) {
       throw makeError('PINNED_DIALOGS_CHANGED');
     }
 
     const changing = new Set(peerIds);
     const rest = filter.pinnedPeerIds.filter((peerId) => !changing.has(peerId));
     const pinnedPeerIds = pinned ? [...peerIds, ...rest] : rest;
-    // the limit is about the pins the folder would end up with, so the change is whole or not at all
-    if(pinned && pinnedPeerIds.length > await this.apiManager.getLimit('folderPin')) {
-      throw makeError('PINNED_DIALOGS_TOO_MUCH');
+    // the limit is of the chats the folder would end up with - the ones it includes and the pinned ones, a pin adds its
+    // chat to them (tdesktop's `pinnedChatsLimit` of a folder) - so the change is whole or not at all. A folder that
+    // is over the limit already (it was lowered) still takes a pin of a chat it holds
+    if(pinned) {
+      const held = new Set([...(filter.includePeerIds || []), ...filter.pinnedPeerIds]);
+      const total = new Set([...held, ...peerIds]).size;
+      if(total > held.size && total > limit) {
+        throw makeError('PINNED_DIALOGS_TOO_MUCH');
+      }
     }
 
     return this.setFilterPinnedPeers(filter, pinnedPeerIds);
   }
 
   public createDialogFilter(filter: MyDialogFilter, prepend?: boolean) {
-    const maxId = Math.max(1, ...Object.keys(this.filters).map((i) => +i));
+    const maxId = Math.max(1, ...Object.keys(this.filters).map((i) => +i), ...this.creatingFilterIds);
     filter = copy(filter);
-    filter.id = maxId + 1;
-    return this.updateDialogFilter(filter, undefined, prepend);
+    const id = filter.id = maxId + 1;
+    this.creatingFilterIds.add(id);
+    const promise = this.updateDialogFilter(filter, undefined, prepend);
+    const release = () => this.creatingFilterIds.delete(id);
+    promise.then(release, release);
+    return promise;
   }
 
   public updateDialogFilter(filter: MyDialogFilter, remove = false, prepend = false) {
-    return this.apiManager.invokeApi('messages.updateDialogFilter', {
+    return this.trackEdit(this.apiManager.invokeApi('messages.updateDialogFilter', {
       id: filter.id,
       filter: remove ? undefined : this.getOutputDialogFilter(filter)
     }).then(() => {
@@ -423,8 +464,7 @@ export default class FiltersStorage extends AppManager {
       });
 
       if(prepend) {
-        const f = Object.values(this.filters);
-        const order = f.sort((a, b) => a.localId - b.localId).map((filter) => filter.id);
+        const order = this.getOrderedFilterIds();
         indexOfAndSplice(order, filter.id);
         indexOfAndSplice(order, FOLDER_ID_ARCHIVE);
         order.splice(order[0] === FOLDER_ID_ALL ? 1 : 0, 0, filter.id);
@@ -432,21 +472,49 @@ export default class FiltersStorage extends AppManager {
           _: 'updateDialogFilterOrder',
           order
         });
+
+        // * and on the server, which puts a new folder last, as Android sends it (FilterCreateActivity, atBegin)
+        this.sendDialogFiltersOrder(this.getServerFiltersOrder(order)).catch(noop);
       }
 
       return filter;
-    });
+    }));
   }
 
   public updateDialogFiltersOrder(order: number[]) {
-    return this.apiManager.invokeApi('messages.updateDialogFiltersOrder', {
-      order
-    }).then(() => {
+    order = this.getServerFiltersOrder(order);
+    return this.sendDialogFiltersOrder(order).then(() => {
       this.onUpdateDialogFilterOrder({
         _: 'updateDialogFilterOrder',
         order
       });
     });
+  }
+
+  /** The folders' order as the server takes it: All chats has a place in it for Premium only */
+  private getServerFiltersOrder(order: number[]) {
+    return this.rootScope.premium ? order : order.filter((filterId) => filterId !== FOLDER_ID_ALL);
+  }
+
+  private sendDialogFiltersOrder(order: number[]) {
+    return this.trackEdit(this.apiManager.invokeApi('messages.updateDialogFiltersOrder', {order}));
+  }
+
+  private trackEdit<T>(promise: Promise<T>) {
+    ++this.editsInFlight;
+    ++this.changesSeen;
+    const settle = () => {
+      ++this.changesSeen;
+      if(--this.editsInFlight || !this.syncAfterEdits) {
+        return;
+      }
+
+      this.syncAfterEdits = false;
+      this.syncWithServer().catch(this.onSyncFailed);
+    };
+
+    promise.then(settle, settle);
+    return promise;
   }
 
   /**
@@ -548,15 +616,34 @@ export default class FiltersStorage extends AppManager {
     return reloadPromise;
   }
 
-  public async getDialogFilters(overwrite = false): Promise<MyDialogFilter[]> {
-    const keys = Object.keys(this.filters);
-    if(keys.length > PREPENDED_FILTERS && !overwrite) {
-      return keys.map((filterId) => this.filters[filterId]).sort((a, b) => a.localId - b.localId);
+  /** The kept folders, in their order */
+  private getKeptFilters() {
+    return Object.values(this.filters).sort((a, b) => a.localId - b.localId);
+  }
+
+  /** The kept folders' ids, in their order */
+  private getOrderedFilterIds() {
+    return this.getKeptFilters().map((filter) => filter.id);
+  }
+
+  public async getDialogFilters(overwrite = false, fetched?: MessagesDialogFilters): Promise<MyDialogFilter[]> {
+    if(Object.keys(this.filters).length > PREPENDED_FILTERS && !overwrite) {
+      return this.getKeptFilters();
     }
 
-    const messagesDialogFilters = await this.fetchDialogFilters();
+    const messagesDialogFilters = fetched ?? await this.fetchDialogFilters();
     const prepended = this.prependFilters(messagesDialogFilters.filters);
     return prepended.map((filter) => this.saveDialogFilter(filter, overwrite)).filter(Boolean);
+  }
+
+  /**
+   * The folders the chat list starts with: `getDialogFilters()`, and the kept ones when the server refuses them (an
+   * error, the network), as tdesktop's load keeps its list - the start goes on, and the sync the chat list starts
+   * once it is up asks again. Only for the start: a list taken for the server's elsewhere could lack folders it has,
+   * and a folder made then could take the id of one of them
+   */
+  public getDialogFiltersToStart() {
+    return this.getDialogFilters().catch(() => this.getKeptFilters());
   }
 
   /** The folders as the server has them - and with them whether their tags are on */
@@ -568,19 +655,80 @@ export default class FiltersStorage extends AppManager {
   }
 
   /**
-   * The folders come from the state, and are not asked for again on start - so whether their tags
-   * are on, which the server keeps with them, is asked for on its own, once a session (every other
-   * client loads the folders on start): the state's answer may be from before the switch was
-   * thrown on another device, or not be there at all
+   * The folders come from the state, so the server's are asked for once a session, as every other
+   * client asks on start: a folder made, changed, removed or reordered on another device while this
+   * one was closed reaches it only so - and with them whether their tags are on, which the state may
+   * have from before the switch was thrown elsewhere, or not at all. The chat list asks for it once it
+   * listens to the folders' events: what the answer changes reaches the screen only through them
    */
-  private requestTagsEnabled() {
-    if(this.tagsEnabledRequested) {
+  public syncDialogFilters() {
+    if(this.filtersSynced) {
       return;
     }
 
-    this.tagsEnabledRequested = true;
-    this.fetchDialogFilters().catch(() => {
-      this.tagsEnabledRequested = false;
+    this.filtersSynced = true;
+    this.stateLoaded.then(() => this.syncWithServer()).catch(this.onSyncFailed);
+  }
+
+  // * a sync that failed is asked for again by the next call
+  private onSyncFailed = () => {
+    this.filtersSynced = false;
+  };
+
+  /**
+   * Takes the server's folders when they are not the kept ones - a start with nothing changed elsewhere
+   * changes nothing, and tells the screen nothing. An answer that crossed an edit of a folder may have it
+   * as it was before: it is asked for again once the edits are done
+   */
+  private async syncWithServer(): Promise<void> {
+    const changesSeen = this.changesSeen;
+    const fetched = await this.apiManager.invokeApiSingle('messages.getDialogFilters');
+    if(this.editsInFlight) {
+      this.syncAfterEdits = true;
+      return;
+    }
+
+    if(this.changesSeen !== changesSeen) {
+      return this.syncWithServer();
+    }
+
+    // * taken whole, the tags' switch with the folders
+    this.setTagsEnabled(!!fetched.pFlags?.tags_enabled);
+    if(!this.isKeptAsServer(fetched.filters)) {
+      return this.reloadDialogFilters(fetched);
+    }
+  }
+
+  /** Whether the kept folders are the server's ones, in its order: what an edit would send would say the same */
+  private isKeptAsServer(serverFilters: DialogFilter[]) {
+    const keptIds = this.getOrderedFilterIds();
+    indexOfAndSplice(keptIds, FOLDER_ID_ARCHIVE);
+    const serverIds = serverFilters.map((filter) => filter._ === 'dialogFilterDefault' ? FOLDER_ID_ALL : filter.id);
+    if(!serverIds.includes(FOLDER_ID_ALL)) {
+      serverIds.unshift(FOLDER_ID_ALL);
+    }
+
+    if(keptIds.join() !== serverIds.join()) {
+      return false;
+    }
+
+    const peerIds = (peers: InputPeer[]) => (peers || []).map((peer) => this.appPeersManager.getPeerId(peer)).join();
+    const flags = (pFlags: object) => Object.keys(pFlags || {}).filter((key) => (pFlags as any)[key]).sort().join();
+    return serverFilters.every((server) => {
+      if(server._ === 'dialogFilterDefault') {
+        return true;
+      }
+
+      // * as an edit would send it: a kept folder includes its pinned chats as well
+      const kept = this.getOutputDialogFilter(this.filters[server.id]) as DialogFilter.dialogFilter;
+      return kept._ === server._ &&
+        JSON.stringify(kept.title) === JSON.stringify(server.title) &&
+        kept.emoticon === server.emoticon &&
+        kept.color === server.color &&
+        flags(kept.pFlags) === flags(server.pFlags) &&
+        kept.pinnedPeerIds.join() === peerIds(server.pinned_peers) &&
+        kept.includePeerIds.join() === peerIds(server.include_peers) &&
+        (kept.excludePeerIds || []).join() === peerIds((server as DialogFilter.dialogFilter).exclude_peers);
     });
   }
 
@@ -589,6 +737,7 @@ export default class FiltersStorage extends AppManager {
       return;
     }
 
+    ++this.changesSeen;
     this.tagsEnabled = enabled;
     this.appStateManager.pushToState('filtersTagsEnabled', enabled);
   }
@@ -644,7 +793,12 @@ export default class FiltersStorage extends AppManager {
         }
       }
 
+      // * the folder's place is this storage's own: a folder handed back keeps the place it had when it was read (an
+      // * edit screen's copy), which a reorder since may have given another folder - two folders of one place share
+      // * the index of their chats
+      const {localId} = oldFilter;
       filter = Object.assign(oldFilter, filter);
+      filter.localId = localId;
     } else {
       this.filters[filter.id] = filter;
     }
@@ -652,6 +806,7 @@ export default class FiltersStorage extends AppManager {
     this.setLocalId(filter);
 
     if(!silent) {
+      ++this.changesSeen;
       if(update) {
         this.rootScope.dispatchEvent('filter_update', filter);
       } else if(!oldFilter) {
@@ -729,11 +884,14 @@ export default class FiltersStorage extends AppManager {
     });
   }
 
-  public editExportedInvite(id: number, slug: string, peerIds: PeerId[], title: string) {
+  /**
+   * The link's chats, and only them: its name stays what it is - one given in another client too, as tdesktop edits
+   * the chats of a link (edit_filter_links.cpp, `f_peers` alone)
+   */
+  public editExportedInvite(id: number, slug: string, peerIds: PeerId[]) {
     return this.apiManager.invokeApi('chatlists.editExportedInvite', {
       chatlist: this.getChatlistInput(id),
       slug,
-      title,
       peers: peerIds.map((peerId) => this.appPeersManager.getInputPeerById(peerId))
     });
   }

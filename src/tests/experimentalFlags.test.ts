@@ -74,6 +74,22 @@ describe('experimental flags', () => {
     }
   });
 
+  test('a flag in the URL is a parameter of its own, not a piece of another one', async() => {
+    const initial = location.href;
+    history.replaceState(null, '', '/k/?latest=1&q=debug=1&xa11y=1&noPfs=1#tgWebAuthToken=1');
+    try {
+      const {flags, modes} = await loadFresh();
+      expect(flags.isFlagInURL('test')).toBe(false);
+      expect(modes.debug).toBe(false);
+      expect(modes.a11y).toBe(false);
+      expect(modes.pfs).toBe(false);
+      // * and what is not in it does not leave it
+      expect(flags.getURLWithoutFlags(['test', 'debug'])).toBeUndefined();
+    } finally {
+      history.replaceState(null, '', initial);
+    }
+  });
+
   test('a worker gets the kept flags in its URL, but not the ones only the page reads', async() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(['debug', 'logs', 'rtl', 'noObjectUrlRevoke']));
     const {workerProxy} = await loadFresh();
@@ -86,14 +102,16 @@ describe('experimental flags', () => {
 
   test('nor the page\'s own URL flags that only the page reads, while its own ?logs=1 goes on', async() => {
     const initial = location.href;
-    history.replaceState(null, '', '/k/?rtl=1&memoryWatch=1&logs=1&noPfs=1');
+    history.replaceState(null, '', '/k/?rtl=1&memoryWatch=1&spoiler2=1&noOpusDred=1&logs=1&noPfs=1');
     try {
       const {workerProxy} = await loadFresh();
       const url = workerProxy.makeWorkerURL('https://web.telegram.org/k/worker.js');
       expect(url.searchParams.get('noPfs')).toBe('1');
       // * a worker of its own, collecting from its start: a tab without the flag never turns it off
       expect(url.searchParams.get('logs')).toBe('1');
-      expect(['rtl', 'memoryWatch'].filter((flag) => url.searchParams.has(flag))).toEqual([]);
+      // * spoiler2 went with its setting, and an address that still carries it shares the others' worker;
+      // * the calls read noOpusDred in the page
+      expect(['rtl', 'memoryWatch', 'spoiler2', 'noOpusDred'].filter((flag) => url.searchParams.has(flag))).toEqual([]);
     } finally {
       history.replaceState(null, '', initial);
     }

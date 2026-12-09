@@ -8,7 +8,7 @@
 import type GroupCallConnectionInstance from '@lib/calls/groupCallConnectionInstance';
 import safeReplaceObject from '@helpers/object/safeReplaceObject';
 import {nextRandomUint} from '@helpers/random';
-import {Chat, ChatFull, DataJSON, GroupCall, GroupCallParticipant, GroupCallParticipantVideoSourceGroup, GroupCallStreamChannel, InputFileLocation, InputGroupCall, InputPeer, Peer, PhoneGroupCall, PhoneGroupParticipants, PhoneJoinGroupCall, PhoneJoinGroupCallPresentation, Update, Updates} from '@layer';
+import {Chat, ChatFull, DataJSON, GroupCall, GroupCallParticipant, GroupCallParticipantVideoSourceGroup, GroupCallStreamChannel, InputFileLocation, InputGroupCall, InputPeer, Message, MessageAction, Peer, PhoneGroupCall, PhoneGroupParticipants, PhoneJoinGroupCall, PhoneJoinGroupCallPresentation, Update, Updates} from '@layer';
 import {FOLDER_ID_ALL, NULL_PEER_ID} from '@appManagers/constants';
 import {AppManager} from '@appManagers/manager';
 import getPeerId from '@appManagers/utils/peers/getPeerId';
@@ -27,6 +27,7 @@ import {toTelegramSource} from '@lib/calls/utils';
 import {CONFERENCE_PREVIEW_PARTICIPANTS_LIMIT, GROUP_CALL_PARTICIPANTS_LOAD_LIMIT} from '@lib/calls/constants';
 import pause from '@helpers/schedulers/pause';
 import filterUnique from '@helpers/array/filterUnique';
+import PendingInvitesStore, {GroupCallPendingInvitesSnapshot} from '@lib/calls/pendingInvites';
 
 export type GroupCallId = GroupCall['id'];
 
@@ -176,6 +177,15 @@ export class AppGroupCallsManager extends AppManager {
   // resyncParticipantsAfterDroppedUpdate).
   private participantsResyncs: Map<GroupCallId, Promise<void>>;
 
+  // Who each call has invited and is not in it yet (see pendingInvites.ts): kept here, where the
+  // outgoing invitation messages' edits and deletions arrive whether or not their chat is loaded.
+  private _pendingInvites: PendingInvitesStore;
+  private get pendingInvites() {
+    return this._pendingInvites ??= new PendingInvitesStore((snapshot) => {
+      this.rootScope.dispatchEvent('group_call_pending_invites', snapshot);
+    });
+  }
+
   protected after() {
     this.name = 'GROUP-CALLS';
 
@@ -200,6 +210,7 @@ export class AppGroupCallsManager extends AppManager {
     this.rootScope.addEventListener('group_call_update', (groupCall) => {
       if(groupCall._ === 'groupCallDiscarded') {
         this.participants.delete(groupCall.id);
+        this.pendingInvites.dropCall(groupCall.id);
       }
     });
   }
@@ -361,6 +372,15 @@ export class AppGroupCallsManager extends AppManager {
 
     const peerId = getPeerId(participant.peer);
 
+    // `self` marks the row the account speaks with: its own user, or a channel it joined a video chat as —
+    // never another user. Everything downstream (the call's own row, the list, the menu, leave
+    // reconciliation) takes the flag for "this row is you", so a user row that is not ours never keeps it.
+    if(participant.pFlags.self && peerId.isUser() && peerId !== this.rootScope.myId) {
+      this.log.warn('group call participant: another user\'s row marked as ours', {groupCallId, peerId});
+      participant = {...participant, pFlags: {...participant.pFlags}};
+      delete participant.pFlags.self;
+    }
+
     const oldParticipant = participants.get(peerId);
     const hasLeft = participant.pFlags.left;
     if(!oldParticipant && hasLeft) {
@@ -406,6 +426,9 @@ export class AppGroupCallsManager extends AppManager {
     }
     if(hasLeft) {
       participants.delete(peerId);
+    } else {
+      // * in the call now: no longer invited (tdesktop data_group_call.cpp:831)
+      this.pendingInvites.remove(groupCallId, peerId);
     }
 
     this.rootScope.dispatchEvent('group_call_participant', {
@@ -639,6 +662,22 @@ export class AppGroupCallsManager extends AppManager {
       },
       options: {cacheKey: JSON.stringify([id, generation, limit])}
     });
+  }
+
+  /**
+   * The chat's call as the server has it now, if one is running there and is `id` when that is given — what a
+   * link may put us into (tdesktop SessionNavigation::joinVoiceChatFromLink asks channels.getFullChannel first:
+   * a call the cache still holds may be over). None otherwise.
+   */
+  public async getRunningGroupCall(chatId: ChatId, id?: GroupCallId): Promise<GroupCall.groupCall> {
+    const chatFull = await this.appProfileManager.getChatFull(chatId, true);
+    const input = (chatFull as ChatFull.channelFull | ChatFull.chatFull).call as InputGroupCall.inputGroupCall;
+    if(input?._ !== 'inputGroupCall' || (id !== undefined && String(input.id) !== String(id))) {
+      return;
+    }
+
+    const call = await this.getGroupCallFull(input.id);
+    return call._ === 'groupCall' ? call : undefined;
   }
 
   /**
@@ -1085,7 +1124,14 @@ export class AppGroupCallsManager extends AppManager {
     // early-returns for an uncached `left` row) — while still holding the key.
     // tdesktop erases `left` before anything else (data_group_call.cpp:726-744),
     // so such an identity stays in its stale set and is rekeyed away from.
-    const live = normalizedParticipants.filter((p) => !p.pFlags.left);
+    // And it is a peer's LAST row that says it: the rows are applied in order, so a row listing
+    // someone that a later `left` row takes back has left nothing in the cache to count.
+    const lastRows = new Map<string, GroupCallParticipant>();
+    for(const participant of normalizedParticipants) {
+      const {peer} = participant;
+      lastRows.set(peer._ === 'peerUser' ? `user${peer.user_id}` : `peer${getPeerId(peer)}`, participant);
+    }
+    const live = [...lastRows.values()].filter((p) => !p.pFlags.left);
     const freshPeerIds = new Set(live.map((p) => getPeerId(p.peer)));
     const freshUserIds = live
     .map((p) => (p.peer as Peer.peerUser).user_id)
@@ -1254,6 +1300,8 @@ export class AppGroupCallsManager extends AppManager {
         video_stopped: !options.joinVideo
       };
 
+      if(options.inviteHash) request.invite_hash = options.inviteHash;
+
       // Conference (TdE2E) extras — only set when the caller drove the join
       // through the e2e path. Server distinguishes a conference join by the
       // presence of both fields.
@@ -1418,7 +1466,8 @@ export class AppGroupCallsManager extends AppManager {
     dcId ??= full.stream_dc_id || await this.apiManager.getBaseDcId();
 
     try {
-      const res = await this.apiManager.invokeApi('phone.getGroupCallStreamChannels', {call}, {dcId});
+      // * the call as the app has it (see fetchRtmpState)
+      const res = await this.apiManager.invokeApi('phone.getGroupCallStreamChannels', {call: groupCallToInput(full)}, {dcId});
       return {
         channels: res.channels,
         dcId,
@@ -1448,6 +1497,11 @@ export class AppGroupCallsManager extends AppManager {
     }
   }
 
+  /**
+   * The service worker asks for a live stream by the call in its URL, which a page or a file being played can name
+   * as well: the call is one the app has, by its id, and what goes to the server is made from it - never the object
+   * the URL had in its place
+   */
   public fetchRtmpState(call: InputGroupCall.inputGroupCall, overwrite?: boolean) {
     const callId = call.id;
     const cached = this.cachedStreamChannels.get(callId);
@@ -1467,23 +1521,23 @@ export class AppGroupCallsManager extends AppManager {
     return promise;
   }
 
-  public fetchRtmpPart(location: InputFileLocation.inputGroupCallStream, dcId: number) {
+  public async fetchRtmpPart(location: InputFileLocation.inputGroupCallStream, dcId: number) {
     // return Promise.reject(makeError('TIME_TOO_BIG'));
-    return this.apiFileManager.requestFilePart({
+    const result = await this.apiFileManager.requestFilePart({
       dcId,
-      location,
+      // * the call as the app has it, like fetchRtmpState's
+      location: {...location, call: this.getGroupCallInput((location.call as InputGroupCall.inputGroupCall).id)},
       offset: 0,
       limit: 512 * 1024,
       priority: 32,
       floodMaxTimeout: 0
-    }).then((result) => {
-      if(!result.bytes.length) {
-        return;
-      }
-
-      const info = parseVideoStreamInfo(result.bytes);
-      return info;
     });
+
+    if(!result.bytes.length) {
+      return;
+    }
+
+    return parseVideoStreamInfo(result.bytes);
   }
 
   public fetchRtmpUrl(peerId: PeerId, revoke = false) {
@@ -1498,7 +1552,9 @@ export class AppGroupCallsManager extends AppManager {
       start: true,
       call,
       video: params.recordVideo,
-      video_portrait: params.videoHorizontal,
+      // `video` and `video_portrait` share flags.2: a defined orientation sets the
+      // bit, so it goes only with a video recording (tdesktop toggleRecording).
+      video_portrait: params.recordVideo ? !params.videoHorizontal : undefined,
       title: params.name || undefined
     });
 
@@ -1579,6 +1635,12 @@ export class AppGroupCallsManager extends AppManager {
    */
   public async inviteToGroupCall(id: GroupCallId, userIds: UserId[]): Promise<UserId[]> {
     const call = this.getGroupCallInput(id);
+    // * invited from the moment they are asked for, and still invited if their slice is refused (tdesktop
+    // * GroupCall::inviteUsers registers them before sending)
+    for(const userId of userIds) {
+      this.registerPendingInvite(id, userId.toPeerId(false), false);
+    }
+
     const slices: UserId[][] = [];
     for(let i = 0; i < userIds.length; i += MAX_INVITES_PER_REQUEST) {
       slices.push(userIds.slice(i, i + MAX_INVITES_PER_REQUEST));
@@ -1613,5 +1675,121 @@ export class AppGroupCallsManager extends AppManager {
     });
 
     return result.link;
+  }
+
+  // ===== Pending invitations =====
+
+  public getPendingInvites(id: GroupCallId): GroupCallPendingInvitesSnapshot {
+    return this.pendingInvites.snapshot(id);
+  }
+
+  /**
+   * A row for someone invited (`calling`: a conference ringing them). Someone in the call already is not
+   * registered (tdesktop Session::registerInvitedToCallUser matches by peer).
+   */
+  public registerPendingInvite(id: GroupCallId, peerId: PeerId, calling: boolean, messageIds?: number[]) {
+    if(this.participants.get(id)?.has(peerId)) {
+      return;
+    }
+
+    this.pendingInvites.register(id, peerId, calling, messageIds);
+  }
+
+  /**
+   * phone.inviteConferenceCallParticipant was accepted: the user is called, with the outgoing invitation
+   * messages its answer carries. Before the answer's updates are applied, so a join or an edit among them
+   * settles the row after (tdesktop GroupCall::inviteToConference).
+   */
+  public registerConferenceInvite(call: InputGroupCall, userId: UserId, updates: Updates) {
+    const peerId = userId.toPeerId(false);
+    let callId: GroupCallId = call._ === 'inputGroupCall' ? call.id : undefined;
+    const messageIds: number[] = [];
+    for(const update of getUpdatesList(updates)) {
+      if(update._ !== 'updateNewMessage') {
+        continue;
+      }
+
+      const action = this.getOutgoingConferenceInviteAction(update.message, peerId);
+      if(action && (callId === undefined || '' + action.call_id === '' + callId)) {
+        callId ??= action.call_id;
+        messageIds.push(update.message.id);
+      }
+    }
+
+    if(callId !== undefined) {
+      this.registerPendingInvite(callId, peerId, true, messageIds);
+    }
+  }
+
+  /** A legacy video chat's "invited to the video chat" message names who are invited (tdesktop history_item.cpp:6736). */
+  public registerInvitedToGroupCall(action: MessageAction.messageActionInviteToGroupCall) {
+    if(action.call?._ !== 'inputGroupCall') {
+      return;
+    }
+
+    for(const userId of action.users) {
+      this.registerPendingInvite(action.call.id, userId.toPeerId(false), false);
+    }
+  }
+
+  /**
+   * Any edit of an outgoing invitation stops the calling, whatever the message says now: the invitation was
+   * declined, missed or answered (tdesktop history_item.cpp:2682). Called for edits of messages not loaded too.
+   */
+  public onConferenceInviteMessageEdit(message: Message) {
+    const peerId = this.getOutgoingConferenceInvitePeerId(message);
+    if(peerId) {
+      this.pendingInvites.stopCallingByMessage(peerId, message.id);
+    }
+  }
+
+  /** Private chats' and basic groups' messages deleted, by server id. */
+  public onMessagesDeleted(messageIds: number[]) {
+    this.pendingInvites.removeByMessages(messageIds);
+  }
+
+  /** "Stop calling": the invitation is declined for them (tdesktop Instance::declineOutgoingConferenceInvite). */
+  public async stopCallingPendingInvite(id: GroupCallId, peerId: PeerId): Promise<void> {
+    const entry = this.pendingInvites.get(id, peerId);
+    if(!entry?.calling || !entry.outgoingMessageIds.length) {
+      return;
+    }
+
+    // * stops at once, as tdesktop: the answers' edits only say the same again
+    this.pendingInvites.stopCalling(id, peerId);
+    await Promise.all(entry.outgoingMessageIds.map((messageId) => {
+      return this.appCallsManager.declineConferenceCallInvite(messageId);
+    }));
+  }
+
+  /** "Discard invite": the invitation messages go for both sides, and the row with them. */
+  public async discardPendingInvite(id: GroupCallId, peerId: PeerId): Promise<void> {
+    const entry = this.pendingInvites.get(id, peerId);
+    if(!entry?.outgoingMessageIds.length) {
+      return;
+    }
+
+    this.pendingInvites.remove(id, peerId);
+    await this.appMessagesManager.deleteMessages(peerId, entry.outgoingMessageIds, true);
+  }
+
+  private getOutgoingConferenceInviteAction(message: Message, peerId?: PeerId) {
+    if(message?._ !== 'messageService' ||
+      message.action?._ !== 'messageActionConferenceCall' ||
+      !message.pFlags.out ||
+      message.peer_id?._ !== 'peerUser' ||
+      (peerId !== undefined && message.peer_id.user_id.toPeerId(false) !== peerId)) {
+      return;
+    }
+
+    return message.action;
+  }
+
+  private getOutgoingConferenceInvitePeerId(message: Message): PeerId | undefined {
+    if(!this.getOutgoingConferenceInviteAction(message)) {
+      return;
+    }
+
+    return ((message as Message.messageService).peer_id as Peer.peerUser).user_id.toPeerId(false);
   }
 }

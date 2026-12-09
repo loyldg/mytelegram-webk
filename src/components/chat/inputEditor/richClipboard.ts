@@ -5,7 +5,11 @@ import {isInTable} from '@tiptap/pm/tables';
 import type {EditorView} from '@tiptap/pm/view';
 import {effectiveOrderedListItemValue, listItemMarkers} from '@components/chat/inputEditor/orderedList';
 import {entitiesFittingSchema, telegramTextToTiptap} from '@components/chat/inputEditor/model';
+import {richMessageToTiptap} from '@components/chat/inputEditor/richMessage';
+import {buildChatTableClipboardSerializer} from '@components/chat/inputEditor/tableClipboard';
 import {getCopiedTextWithEntities} from '@helpers/prepareTextWithEntitiesForCopying';
+import {mapRichQuoteTexts, normalizeRichQuoteFragment} from '@lib/richQuote';
+import type {PageBlock, PageListItem, PageListOrderedItem} from '@layer';
 import instantViewStyles from '@components/instantViewStyles';
 
 function directListItems(list: HTMLOListElement | HTMLUListElement) {
@@ -281,11 +285,13 @@ type AtomText = (element: Element) => string | undefined;
  * writes it (`leafText`: an emoji's character, nothing for an anchor). Undefined for an empty wrapper
  * of formatting, which is nothing.
  */
-function atomReader(schema: Schema, ownerDocument: Document): AtomText {
+function atomReader(schema: Schema): AtomText {
   const parser = ProseMirrorDOMParser.fromSchema(schema);
   return (element) => {
     if(element.tagName === 'BR' || element.hasChildNodes()) return;
-    const container = ownerDocument.createElement('div');
+    // * read where it was parsed, the paste's inert document: put into the app's, even a detached node of it, a
+    // * pasted `<img>` would load there and run its `onerror`
+    const container = element.ownerDocument.createElement('div');
     container.append(element.cloneNode(true));
     const {content} = parser.parseSlice(container);
     if(!content.size) return;
@@ -456,7 +462,7 @@ function paragraphsInText(root: DocumentFragment, plain: PlainWord[], atomText: 
  */
 function keepPastedParagraphsApart(root: DocumentFragment, text: string | undefined, view: EditorView) {
   const ownerDocument = view.dom.ownerDocument;
-  const atomText = atomReader(view.state.schema, ownerDocument);
+  const atomText = atomReader(view.state.schema);
   const paragraphs = Array.from(root.querySelectorAll('p')).filter((paragraph) => !isBlankParagraph(paragraph, atomText));
   if(paragraphs.length < 2) return false;
   const plain = text ? plainTextWords(text) : [];
@@ -486,6 +492,74 @@ function keepPastedParagraphsApart(root: DocumentFragment, text: string | undefi
   return changed;
 }
 
+/**
+ * Puts bare table parts (a copied row or cells) into the table they come from, as ProseMirror's reading of HTML does,
+ * and gives back what now holds them.
+ */
+function wrapTableParts(root: DocumentFragment) {
+  const first = Array.from(root.children).find((element) => !isClipboardFiller(element));
+  if(!first?.matches('tr, td, th, thead, tbody, tfoot, caption, colgroup, col')) return;
+  const ownerDocument = root.ownerDocument;
+  const table = ownerDocument.createElement('table');
+  let container: HTMLElement = table;
+  const cell = first.matches('td, th');
+  if(cell || first.tagName === 'TR') container = container.appendChild(ownerDocument.createElement('tbody'));
+  if(cell) container = container.appendChild(ownerDocument.createElement('tr'));
+  else if(first.tagName === 'COL') container = container.appendChild(ownerDocument.createElement('colgroup'));
+  container.append(root);
+  root.append(table);
+  return container;
+}
+
+// what the pasted stylesheets may cost: selectors tried on elements, and declarations put on them
+const PASTED_STYLE_MATCHES_LIMIT = 32 * 1024 * 1024;
+const PASTED_STYLE_TEXT_LIMIT = 1024 * 1024;
+
+/**
+ * Puts the pasted `<style>`s' rules on the elements they match, as ProseMirror does, so that the parse rules read
+ * them, and takes the `<style>`s out, so that ProseMirror never does: it appends each rule to an element's
+ * `style.cssText`, which reparses all appended before it, and a page's few KB of rules took a minute. Here an element's
+ * declarations are set at once, and stylesheets that would cost more than the limits are dropped, the text kept.
+ */
+function inlineStylesheets(root: DocumentFragment) {
+  const styles = Array.from(root.querySelectorAll('style'));
+  if(!styles.length) return false;
+
+  // a selector reads bare table parts in their table, as ProseMirror's reading matched them (a fragment's table parts
+  // are in it already)
+  const tableParts = wrapTableParts(root);
+  const styleDocument = root.ownerDocument.implementation.createHTMLDocument('');
+  styleDocument.body.append(root);
+  const declarations = new Map<HTMLElement, string[]>();
+  const elementsCount = styleDocument.body.querySelectorAll('*').length;
+  let matches = 0, length = 0;
+  for(const sheet of Array.from(styleDocument.styleSheets)) {
+    for(const rule of Array.from(sheet.cssRules)) {
+      if(rule.type !== CSSRule.STYLE_RULE) continue;
+      const {selectorText, style: {cssText}} = rule as CSSStyleRule;
+      if(!cssText) continue;
+      const elements = styleDocument.body.querySelectorAll<HTMLElement>(selectorText);
+      length += elements.length * cssText.length;
+      if((matches += elementsCount) > PASTED_STYLE_MATCHES_LIMIT || length > PASTED_STYLE_TEXT_LIMIT) {
+        declarations.clear();
+        break;
+      }
+
+      elements.forEach((element) => {
+        const texts = declarations.get(element);
+        if(texts) texts.push(cssText);
+        else declarations.set(element, [element.getAttribute('style') || '', cssText]);
+      });
+    }
+  }
+
+  declarations.forEach((texts, element) => element.setAttribute('style', texts.join(';')));
+  while(styleDocument.body.firstChild) root.append(styleDocument.body.firstChild);
+  if(tableParts) root.replaceChildren(...Array.from(tableParts.childNodes));
+  styles.forEach((style) => style.remove());
+  return true;
+}
+
 /** Keep only the clipboard's fragment, with the ancestry its formatting and block structure need. */
 function keepClipboardFragment(root: DocumentFragment, inTable: boolean, schema: Schema) {
   const ownerDocument = root.ownerDocument;
@@ -497,38 +571,9 @@ function keepClipboardFragment(root: DocumentFragment, inTable: boolean, schema:
       start = comment;
     } else if(start && comment.nodeValue.trim() === 'EndFragment') {
       // Match ProseMirror's table-part context before CSS or another paste transform reads it.
-      let tableParts: HTMLElement;
-      const first = Array.from(root.children).find((element) => !isClipboardFiller(element));
-      if(first?.matches('tr, td, th, thead, tbody, tfoot, caption, colgroup, col')) {
-        const table = ownerDocument.createElement('table');
-        let container: HTMLElement = table;
-        const cell = first.matches('td, th');
-        if(cell || first.tagName === 'TR') container = container.appendChild(ownerDocument.createElement('tbody'));
-        if(cell) container = container.appendChild(ownerDocument.createElement('tr'));
-        else if(first.tagName === 'COL') container = container.appendChild(ownerDocument.createElement('colgroup'));
-        container.append(root);
-        root.append(table);
-        tableParts = container;
-      }
-
-      const styles = Array.from(root.querySelectorAll('style'));
-      if(styles.length) {
-        // Match ProseMirror's stylesheet handling while selectors still have their source context.
-        const styleDocument = ownerDocument.implementation.createHTMLDocument('');
-        styleDocument.body.append(root);
-        for(const sheet of Array.from(styleDocument.styleSheets)) {
-          for(const rule of Array.from(sheet.cssRules)) {
-            if(rule.type !== CSSRule.STYLE_RULE) continue;
-            const styleRule = rule as CSSStyleRule;
-            styleDocument.body.querySelectorAll<HTMLElement>(styleRule.selectorText).forEach((element) => {
-              element.style.cssText += styleRule.style.cssText;
-            });
-          }
-        }
-
-        while(styleDocument.body.firstChild) root.append(styleDocument.body.firstChild);
-        styles.forEach((style) => style.remove());
-      }
+      const tableParts = wrapTableParts(root);
+      // while selectors still have their source context
+      inlineStylesheets(root);
 
       // A grid pasted into a table stays rows or cells, so the table plugin can replace that grid.
       if(inTable && tableParts) {
@@ -615,11 +660,35 @@ function clipboardHasSourceContext(root: DocumentFragment, text: string) {
 }
 
 /**
+ * A form's controls stand in for its own properties by their names: with one named `tagName`, `nodeName` or
+ * `parentNode` in it, whatever reads the form — the paste hooks, ProseMirror's parser — reads that control
+ * instead, and throws or loses its way. A field has no forms: each becomes the block it is read as, with its
+ * attributes and what is in it. Through a range and `Element`'s own methods, since the form's `replaceWith`,
+ * `childNodes` or `getAttribute` can be a control too.
+ */
+function unwrapForms(root: DocumentFragment) {
+  const forms = root.querySelectorAll('form');
+  const range = root.ownerDocument.createRange();
+  const {getAttributeNames, getAttribute} = Element.prototype;
+  forms.forEach((form) => {
+    const block = root.ownerDocument.createElement('div');
+    getAttributeNames.call(form).forEach((name: string) => block.setAttribute(name, getAttribute.call(form, name)));
+    range.selectNodeContents(form);
+    block.append(range.extractContents());
+    range.selectNode(form);
+    range.deleteContents();
+    range.insertNode(block);
+  });
+  return !!forms.length;
+}
+
+/**
  * How the blocks of what is pasted from elsewhere become the field's lines: a block the copy only
  * reached the start of is left out, and paragraphs stay as far apart as they were. Not the field's
  * own copy (`data-pm-slice`), which is the field's lines already. Listed after `ChatPlainListPaste`,
  * so it reads the HTML first (Tiptap asks the plugins in reverse), before a list there is written
- * out as paragraphs.
+ * out as paragraphs. Being the first to read it as markup, it is also where a pasted form is taken
+ * off what is in it (`unwrapForms`), and where a paste that could not be read is kept from the browser.
  */
 export const ChatPastedBlocks = Extension.create({
   name: 'chatPastedBlocks',
@@ -629,22 +698,52 @@ export const ChatPastedBlocks = Extension.create({
     // and hands only the HTML on
     let text: string;
     let isPaste = false;
+    // that event, and the one ProseMirror has begun to read the clipboard of
+    let current: Event;
+    let read: Event;
     const readText = (_view: EditorView, event: ClipboardEvent | DragEvent) => {
       isPaste = event.type === 'paste';
       text = ((event as ClipboardEvent).clipboardData || (event as DragEvent).dataTransfer)?.getData('text/plain');
-      queueMicrotask(() => text = undefined);
+      current = event;
+      queueMicrotask(() => text = current = undefined);
       return false;
     };
 
+    // ProseMirror prevents the event's default only once it has read the clipboard and put it into the
+    // document. A hook or the parser throwing on the way leaves the event to the browser, which inserts
+    // the clipboard's HTML into the field as it is, past the schema: frames, forms and styles included.
+    // What could not be read is not pasted at all
+    const keepFromBrowser = (event: Event) => {
+      if(event === read && !event.defaultPrevented) event.preventDefault();
+      read = undefined;
+    };
+
     return [new Plugin({
+      // a listener the field's element gets here runs after ProseMirror's own, whether that threw or not
+      view: ({dom}) => {
+        dom.addEventListener('paste', keepFromBrowser);
+        dom.addEventListener('drop', keepFromBrowser);
+        return {
+          destroy: () => {
+            dom.removeEventListener('paste', keepFromBrowser);
+            dom.removeEventListener('drop', keepFromBrowser);
+          }
+        };
+      },
       props: {
         handleDOMEvents: {paste: readText, drop: readText},
+        transformPastedText: (pasted) => {
+          read = current;
+          return pasted;
+        },
         transformPastedHTML: (html, view) => {
+          read = current;
           // Native HTML clipboards can include the source document around the copied fragment.
           // Keep only the fragment before any paste plugin interprets its blocks or metadata.
           const template = view.dom.ownerDocument.createElement('template');
           template.innerHTML = html;
           const root = template.content;
+          const unwrapped = unwrapForms(root);
           const clipped = html.includes('StartFragment') && keepClipboardFragment(root, isInTable(view.state), view.state.schema);
           if(isPaste && !clipped && text && /<html[\s>]/i.test(html) && clipboardHasSourceContext(root, text)) {
             // Replace contradictory HTML within the normal paste pipeline, so every event hook
@@ -660,15 +759,61 @@ export const ChatPastedBlocks = Extension.create({
             root.firstElementChild?.setAttribute('data-pm-slice', `${slice.openStart} ${slice.openEnd} []`);
             return template.innerHTML;
           }
-          if(root.querySelector('[data-pm-slice]')) return clipped ? template.innerHTML : html;
+          // a paste without the fragment's marks has its stylesheets read here too, last, as ProseMirror read them: not
+          // by ProseMirror
+          if(root.querySelector('[data-pm-slice]')) {
+            return inlineStylesheets(root) || clipped || unwrapped ? template.innerHTML : html;
+          }
           const removed = removeTrailingEmptyBlock(root);
           const spaced = keepPastedParagraphsApart(root, text, view);
-          return clipped || removed || spaced ? template.innerHTML : html;
+          const inlined = inlineStylesheets(root);
+          return clipped || unwrapped || removed || spaced || inlined ? template.innerHTML : html;
         }
       }
     })];
   }
 });
+
+/** Whether a list in `blocks` labels an item with a marker of its own (`num`, a copy's that is no number) */
+function hasOwnListMarkers(blocks: PageBlock[]): boolean {
+  return blocks.some((block) => {
+    switch(block._) {
+      case 'pageBlockList':
+      case 'pageBlockOrderedList':
+        return (block.items as (PageListItem | PageListOrderedItem)[])
+        .some((item) => ('num' in item && item.num) || ('blocks' in item && hasOwnListMarkers(item.blocks)));
+      case 'pageBlockBlockquoteBlocks':
+      case 'pageBlockDetails':
+        return hasOwnListMarkers(block.blocks);
+      default:
+        return false;
+    }
+  });
+}
+
+/**
+ * What a copy of a rich message carries of it (`richMessageCopy`), as this field's document: the texts
+ * a rich message can carry (`mapRichQuoteTexts`: a picture's or a file's caption a paragraph, a button
+ * its label), since any page can write them. None where the field cannot hold it all (a plain one, a
+ * heading in it, a list's markers of its own, which it would number anew), which then takes the
+ * copy's flat text and entities.
+ */
+function copiedRichMessageDocument(blocks: PageBlock[] | undefined, schema: Schema) {
+  if(!blocks) return;
+  try {
+    const content = mapRichQuoteTexts(blocks, (text) => normalizeRichQuoteFragment(text), {copy: true});
+    if(!content.length || hasOwnListMarkers(content)) return;
+    const doc = schema.nodeFromJSON(richMessageToTiptap({
+      _: 'richMessage',
+      pFlags: {},
+      blocks: content,
+      photos: [],
+      documents: []
+    }));
+    doc.check();
+    return doc;
+  } catch(err) {}
+}
 
 /**
  * A message copied out of a chat (its menu's Copy, a profile note, a translation) carries its text
@@ -679,8 +824,8 @@ export const ChatPastedBlocks = Extension.create({
  * too. Not through `serializeForClipboard`: the field's copy hooks look at its own selection.
  * Only a paragraph's edge is open, to join the line the copy is pasted into: a quote or a code
  * block at an edge stays whole, rather than becoming that line's plain text or taking in its rest.
- * Into a quote's text, a copied quote is its paragraphs: quotes do not nest, and the rest of the
- * copy stays in the quote it lands in too. Not into its author line, the quote's last: what follows
+ * Into a quote's text, a copied quote is its paragraphs, its author a line after them: quotes do not
+ * nest, and the rest of the copy stays in the quote it lands in too. Not into its author line, the quote's last: what follows
  * a line there goes after the quote, and a copied quote stays one.
  */
 function pastedMessageAsFieldHTML(html: string, view: EditorView) {
@@ -692,19 +837,31 @@ function pastedMessageAsFieldHTML(html: string, view: EditorView) {
   if(!copied) return html;
 
   try {
-    const doc = schema.nodeFromJSON(telegramTextToTiptap(copied.text, entitiesFittingSchema(copied.entities, schema)));
+    const doc = copiedRichMessageDocument(copied.blocks, schema) ||
+      schema.nodeFromJSON(telegramTextToTiptap(copied.text, entitiesFittingSchema(copied.entities, schema)));
     const {$from} = view.state.selection;
     const intoQuote = $from.parent.type !== schema.nodes.blockquoteCaption &&
       Array.from({length: $from.depth}, (_, depth) => $from.node(depth + 1))
       .some((node) => node.type === schema.nodes.blockquote);
     const nodes: ProseMirrorNode[] = [];
     doc.forEach((node) => {
-      if(intoQuote && node.type === schema.nodes.blockquote) node.forEach((child) => nodes.push(child));
-      else nodes.push(node);
+      if(intoQuote && node.type === schema.nodes.blockquote) {
+        node.forEach((child) => {
+          if(child.type !== schema.nodes.blockquoteCaption) {
+            nodes.push(child);
+          } else if(child.content.size) {
+            // * its author a line of its own, as a quote written out flat has it (`richMessageToPlainMessage`)
+            nodes.push(schema.nodes.paragraph.create(null, Fragment.from(schema.text('— ')).append(child.content)));
+          }
+        });
+      } else {
+        nodes.push(node);
+      }
     });
     const content = Fragment.fromArray(nodes);
     const isOpen = (node: ProseMirrorNode) => node.type === schema.nodes.paragraph ? 1 : 0;
-    const fragment = DOMSerializer.fromSchema(schema).serializeFragment(content, {document: ownerDocument});
+    // * a table as a table's own copy writes it, its title in it: the field's markup is two tables to the paste
+    const fragment = buildChatTableClipboardSerializer(schema, ownerDocument).serializeFragment(content, {document: ownerDocument});
     (fragment.firstChild as Element).setAttribute('data-pm-slice', `${isOpen(content.firstChild)} ${isOpen(content.lastChild)} []`);
     copied.element.replaceWith(fragment);
   } catch(err) {

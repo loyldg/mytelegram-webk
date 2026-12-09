@@ -1,15 +1,17 @@
 import type AppMediaViewerBase from '@components/mediaViewer/base';
 import showSharedFolderInvitePopup from '@components/popups/sharedFolderInvite';
 import showJoinChatInvitePopup from '@components/popups/joinChatInvite';
-import {createPaymentPopup} from '@components/popups/payment';
-import showPeerPopup from '@components/popups/peer';
+import {createPaymentPopup, PopupPaymentHandle} from '@components/popups/payment';
+import {confirmOpenLink} from '@components/popups/confirmOpenUrl';
 import {showPickUser3Popup, showSharingPicker2Popup} from '@components/popups/pickUser';
 import showStickersPopup from '@components/popups/stickers';
 import {toastNew, hideToast} from '@components/toast';
+import toastError from '@components/toastError';
 import {MOUNT_CLASS_TO} from '@config/debug';
 import IS_GROUP_CALL_SUPPORTED from '@environment/groupCallSupport';
 import {CONFERENCE_CALL_SLUG_REGEXP} from '@lib/calls/constants';
-import addAnchorListener, {listenForMaskedAnchorAuxClicks} from '@helpers/addAnchorListener';
+import addAnchorListener, {listenForMaskedAnchorAuxClicks, setLinkHandler} from '@helpers/addAnchorListener';
+import {PROXY_LINK_TYPES} from '@lib/richTextProcessor/wrapUrl';
 import assumeType from '@helpers/assumeType';
 import findUpAttribute from '@helpers/dom/findUpAttribute';
 import findUpClassName from '@helpers/dom/findUpClassName';
@@ -31,6 +33,7 @@ import showBoostPopup from '@components/popups/boost';
 import showGiftLinkPopup from '@components/popups/giftLink';
 import showStarsPopup, {showGiftStarsPicker} from '@components/popups/stars';
 import showSendGiftPopup from '@components/popups/sendGift';
+import showMyQrCodePopup from '@components/popups/myQrCode';
 import showSendGiftPicker from '@components/popups/sendGiftPicker';
 import type {RequestWebViewOptions} from '@appManagers/appAttachMenuBotsManager';
 import {prefetchStars} from '@stores/stars';
@@ -54,19 +57,25 @@ import showBirthdayPopup, {saveMyBirthday} from '@components/popups/birthday';
 import {getStickerSetInputByShortName} from '@lib/appManagers/utils/stickers/getStickerSetInput';
 import {AppMyStoriesTab} from '@components/solidJsTabs/tabs';
 import showAddBotToChat from '@components/popups/addBotToChat';
+import {isJoinVoiceChatAnchor} from '@components/wrappers/joinVoiceChatAnchor';
 import getBotAddToChatScope from '@appManagers/utils/bots/getBotAddToChatScope';
 import parseBotAdminRights from '@appManagers/utils/bots/parseBotAdminRights';
 import isEphemeralMessage from '@appManagers/utils/messages/isEphemeralMessage';
 import parseChatSpecificTag from '@lib/richTextProcessor/parseChatSpecificTag';
 import searchByTag from '@lib/richTextProcessor/searchByTag';
 import {APP_TABS} from '@lib/appColumns';
-import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import {bindManagersToSession, getSessionOf} from '@lib/accounts/bindManagersToAccount';
 import openBankCardMenu from '@components/bankCardMenu';
 import confirmationPopup from '@components/confirmationPopup';
 import wrapPeerTitle from '@components/wrappers/peerTitle';
 import wrapRichText from '@lib/richTextProcessor/wrapRichText';
 import {getManagersSession, isSessionLeaving} from '@lib/accounts/getCurrentAccount';
 import {isWalletReleased} from '@lib/wallet/release';
+import {tryDecodeURIComponent} from '@helpers/string/parseUriParams';
+import type {AppManagers} from '@lib/managers';
+import splitBotLinkList from '@appManagers/utils/bots/splitBotLinkList';
+import forgetSettledRequest from '@helpers/forgetSettledRequest';
+import {paymentFinished} from '@components/popups/paymentHandle';
 
 /**
  * For a lookup whose failure is only a miss: any error is one but MIDDLEWARE, the end of the account
@@ -82,6 +91,39 @@ const missUnlessSessionEnded = (err: ApiError): undefined => {
 };
 
 /**
+ * The element the event being handled landed on, if it is a click on one. A link the page opens itself - a mini app's
+ * openTelegramLink, handled in a message event on the window, or the link the app is started with, handled in none -
+ * has no element to look at, and looking threw before the link opened.
+ */
+const getEventTargetElement = (event: Event | undefined) => {
+  const target = event?.target as Element;
+  return typeof(target?.closest) === 'function' ? target : undefined;
+};
+
+/**
+ * A link the server turned down - broken, or expired (any 400, as tdesktop reads it) - says so in a toast of its kind:
+ * whether it was turned down. An answer this client could not read (NETWORK_RESULT_UNREADABLE, a 400 made here) says
+ * nothing of the link, only that something went wrong. Neither is said once the account session the link was opened in
+ * (`managers`') is on its way out
+ */
+const toastLinkRefused = (err: ApiError, langPackKey: LangPackKey, managers: object) => {
+  if(err?.code !== 400) {
+    return false;
+  }
+
+  if(err.type === 'NETWORK_RESULT_UNREADABLE') {
+    toastError(err, 'link check unreadable', managers);
+  } else if(!isSessionLeaving(getManagersSession(managers))) {
+    toastNew({langPackKey});
+  }
+
+  return true;
+};
+
+// what a free-messages link says comes this long after its chat opens (Android's 300 ms)
+const NO_PAID_TOKEN_TOAST_DELAY = 300;
+
+/**
  * A link whose section we know but whose path we do not — the one thing worse
  * than not opening it is doing nothing about it. tdesktop answers the same way
  * (`Router::showUnsupportedMessage`).
@@ -90,9 +132,25 @@ const showUnsupportedLinkToast = () => {
   toastNew({langPackKey: 'Link.NotSupported'});
 };
 
+const VIDEO_TIMESTAMP_REG_EXP = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/;
+/**
+ * Where a link's video plays from (`?t=`): seconds, or the `1h2m3s` form tdesktop and Android write into the links they
+ * copy (`1m30s`, `45s`), read as tdesktop's ParseVideoTimestamp reads it. Any other value is taken as before
+ */
+const parseLinkVideoTimestamp = (t: string) => {
+  const match = t && t.match(VIDEO_TIMESTAMP_REG_EXP);
+  return match ?
+    (+match[1] || 0) * 3600 + (+match[2] || 0) * 60 + (+match[3] || 0) :
+    t && +t;
+};
+
 export class InternalLinkProcessor {
   protected managers: TabManagers;
   private processingAddAiStyleSlugs: Set<string> = new Set();
+  // * the payment form of an invoice, one a slug at a time in an account session (tdesktop's CheckoutProcess::Start):
+  // * asked for again while it is being opened or is open (a mini app asking twice, the link pressed again), the same
+  // * one is the answer
+  private invoicesBySession: WeakMap<object, Map<string, Promise<PopupPaymentHandle>>> = new WeakMap();
   private tagSearchVersion = 0;
 
   public showUsernameResolveError(err: ApiError) {
@@ -103,29 +161,13 @@ export class InternalLinkProcessor {
     }
   }
 
-  /**
-   * Asks before a link goes where its address points - a masked link's real address, a tg:// link
-   * this client cannot open - and Open follows it as a plain link, within that press of the button.
-   */
-  private showOpenUrlAlert(element: HTMLAnchorElement) {
-    const href = element.href;
-
-    const a = element.cloneNode(true) as HTMLAnchorElement;
-    a.className = 'anchor-url';
-    a.innerText = href;
-    a.removeAttribute('onclick');
-
-    showPeerPopup('popup-masked-url', {
-      titleLangKey: 'OpenUrlTitle',
-      descriptionLangKey: 'OpenUrlAlert2',
-      descriptionLangArgs: [a],
-      buttons: [{
-        langKey: 'Open',
-        callback: () => {
-          a.click();
-        }
-      }]
-    });
+  /** The peer a link names by its username: a name nobody has, or one that cannot be, is said so, and is none */
+  public async resolveLinkUsername(username: string, managers: TabManagers | AppManagers = this.managers) {
+    try {
+      return await managers.appUsersManager.resolveUsername(username);
+    } catch(err) {
+      this.showUsernameResolveError(err as ApiError);
+    }
   }
 
   public construct(managers: TabManagers) {
@@ -137,7 +179,7 @@ export class InternalLinkProcessor {
 
     addAnchorListener<{}>({
       name: 'showMaskedAlert',
-      callback: ({element}) => this.showOpenUrlAlert(element)
+      callback: ({element}) => confirmOpenLink(element)
     });
 
     // a tg:// link that nothing below handles (wrapUrl names this handler for it)
@@ -148,11 +190,18 @@ export class InternalLinkProcessor {
       callback: ({element}) => this.processUnknownDeepLink(element)
     });
 
+    // * a proxy to connect to (t.me/proxy?…, t.me/socks?…, tg://proxy?…, tg://socks?…): a browser cannot
+    // * reach Telegram through one, so it is a link this client does not open, never the profile @proxy
+    PROXY_LINK_TYPES.forEach((name) => {
+      addAnchorListener({name, noPathnameParams: true, noUriParams: true, callback: showUnsupportedLinkToast});
+      addAnchorListener({name, protocol: 'tg', noPathnameParams: true, noUriParams: true, callback: showUnsupportedLinkToast});
+    });
+
     // a bank card number in a text (wrapRichText) is a link to its menu, not to anywhere
-    (window as any).onBankCardClick = (element: HTMLElement, e: MouseEvent) => {
+    setLinkHandler('onBankCardClick', (element: HTMLElement, e: MouseEvent) => {
       cancelEvent(e);
       openBankCardMenu(element, e);
-    };
+    });
 
     addAnchorListener<{uriParams: {command: string, bot: string}}>({
       name: 'execBotCommand',
@@ -186,7 +235,8 @@ export class InternalLinkProcessor {
 
         return this.managers.appMessagesManager.sendText({
           ...sendingParams,
-          text: '/' + command + (bot ? '@' + bot : '')
+          text: '/' + command + (bot ? '@' + bot : ''),
+          noMarkdown: true
         });
       }
     });
@@ -318,9 +368,10 @@ export class InternalLinkProcessor {
       }>({
         name: 'voicechat',
         protocol: 'tg',
-        callback: ({uriParams}) => {
+        callback: ({uriParams, element}) => {
           const link = this.makeLink(INTERNAL_LINK_TYPE.VOICE_CHAT, uriParams);
-          return this.processInternalLink(link);
+          // * straight to the handler: only here is it known whether the press was on the chat's own "join"
+          return this.processVoiceChatLink(link, {fromServiceMessage: isJoinVoiceChatAnchor(element)});
         }
       });
 
@@ -359,13 +410,13 @@ export class InternalLinkProcessor {
     }
 
     type K1 = {thread?: string, comment?: string, t?: string, option?: string, single?: string};
-    type K2 = {thread?: string, comment?: string, start?: string, startgroup?: string, startchannel?: string, admin?: string, t?: string, text?: string, option?: string, single?: string, game?: string};
+    type K2 = {thread?: string, comment?: string, start?: string, startgroup?: string, startchannel?: string, admin?: string, t?: string, text?: string, option?: string, single?: string, game?: string, free?: string};
     type K3 = {startattach?: string, attach?: string, choose?: TelegramChoosePeerType};
     type K4 = {startapp?: string, mode?: 'compact' | 'fullscreen'};
     type K5 = {story?: string};
     type K6 = {boost?: string};
     type K7 = {voicechat?: string, videochat?: string, livestream?: string};
-    type K8 = {text?: string};
+    type K8 = {text?: string, free?: string};
 
     addAnchorListener<{
     //   pathnameParams: ['c', string, string],
@@ -378,14 +429,15 @@ export class InternalLinkProcessor {
     }>({
       name: 'im',
       callback: async({pathnameParams, uriParams, element, masked}) => {
+        // t.me/s/<username> is the web page of a chat, and names it as t.me/<username> does (Android reads it so)
+        if(pathnameParams?.[0] === 's' && pathnameParams.length > 1) {
+          pathnameParams = pathnameParams.slice(1) as typeof pathnameParams;
+        }
+
         let link: InternalLink;
         if('voicechat' in uriParams || 'videochat' in uriParams || 'livestream' in uriParams) {
           assumeType<K7>(uriParams);
-          link = {
-            _: INTERNAL_LINK_TYPE.VOICE_CHAT,
-            domain: pathnameParams[0],
-            ...uriParams
-          };
+          link = this.makeLink(INTERNAL_LINK_TYPE.VOICE_CHAT, {domain: pathnameParams[0], ...uriParams});
         } else if('boost' in uriParams || pathnameParams?.[0] === 'boost') {
           const channel = pathnameParams?.[0] === 'c' ? pathnameParams[1] : (uriParams as any).c;
           link = {
@@ -415,7 +467,8 @@ export class InternalLinkProcessor {
           link = {
             _: INTERNAL_LINK_TYPE.USER_PHONE_NUMBER,
             phone: pathnameParams[0],
-            text: (uriParams as K8).text
+            text: (uriParams as K8).text,
+            free: (uriParams as K8).free
           };
         } else if(pathnameParams[0] === 'c') {
           assumeType<K1>(uriParams);
@@ -460,17 +513,14 @@ export class InternalLinkProcessor {
             t: uriParams.t,
             text: uriParams.text,
             single: uriParams.single,
-            game: uriParams.game
+            game: uriParams.game,
+            free: uriParams.free
           };
         }
 
         if('startattach' in uriParams || 'attach' in uriParams) {
           assumeType<K3>(uriParams);
-          link = {
-            _: INTERNAL_LINK_TYPE.ATTACH_MENU_BOT,
-            nestedLink: link,
-            ...uriParams
-          };
+          link = this.makeLink(INTERNAL_LINK_TYPE.ATTACH_MENU_BOT, {...uriParams, nestedLink: link});
         }
 
         return this.processInternalLink(link);
@@ -510,7 +560,8 @@ export class InternalLinkProcessor {
         startapp?: string,
         compact?: string,
         story?: string,
-        single?: string
+        single?: string,
+        free?: string
       }
     }>({
       name: 'resolve',
@@ -529,11 +580,12 @@ export class InternalLinkProcessor {
         } else if(uriParams.phone) {
           link = this.makeLink(INTERNAL_LINK_TYPE.USER_PHONE_NUMBER, uriParams as Required<typeof uriParams>);
         } else if(uriParams.domain === 'telegrampassport') {
-
+          // * a Telegram Passport request, which this client cannot answer: said so, as for any link it cannot open
+          return showUnsupportedLinkToast();
         } else if((uriParams.appname || uriParams.startapp) !== undefined) {
           link = this.makeLink(INTERNAL_LINK_TYPE.WEB_APP, {
-            masked,
-            ...uriParams as Required<typeof uriParams>
+            ...uriParams as Required<typeof uriParams>,
+            masked
           });
         } else {
           link = this.makeLink(INTERNAL_LINK_TYPE.MESSAGE, {
@@ -1053,6 +1105,13 @@ export class InternalLinkProcessor {
           case 'send-gift/self':
             return showSendGiftPopup({peerId: rootScope.myId});
 
+          // the own QR code, as tdesktop and Android open it; `/share` points at its Share button (tdesktop), where
+          // Android presses it
+          case 'qr-code':
+            return showMyQrCodePopup();
+          case 'qr-code/share':
+            return showMyQrCodePopup(rootScope.myId, {highlightShare: true});
+
           // destinations outside Settings, which the section table cannot address
           case 'saved-messages':
             return appImManager.setPeer({peerId: appImManager.myId});
@@ -1157,31 +1216,29 @@ export class InternalLinkProcessor {
       }
     });
 
-    // t.me/contact/<token>
-    addAnchorListener<{pathnameParams: ['contact', string]}>({
+    // t.me/contact/<token>?free=<code>
+    addAnchorListener<{pathnameParams: ['contact', string], uriParams: {free?: string}}>({
       name: 'contact',
-      callback: ({pathnameParams}) => {
+      callback: ({pathnameParams, uriParams}) => {
         // the path keeps the token percent-encoded; a broken escape leaves it as it came, a dead link
-        let token = pathnameParams[1] || '';
-        try {
-          token = decodeURIComponent(token);
-        } catch{}
+        const token = tryDecodeURIComponent(pathnameParams[1] || '');
 
         const link: InternalLink = {
           _: INTERNAL_LINK_TYPE.CONTACT_TOKEN,
-          token
+          token,
+          free: uriParams.free
         };
 
         return this.processInternalLink(link);
       }
     });
 
-    // tg://contact?token=<token>
-    addAnchorListener<{uriParams: {token?: string}}>({
+    // tg://contact?token=<token>&free=<code>
+    addAnchorListener<{uriParams: {token?: string, free?: string}}>({
       name: 'contact',
       protocol: 'tg',
       callback: ({uriParams}) => {
-        const link = this.makeLink(INTERNAL_LINK_TYPE.CONTACT_TOKEN, {token: uriParams.token || ''});
+        const link = this.makeLink(INTERNAL_LINK_TYPE.CONTACT_TOKEN, {token: uriParams.token || '', free: uriParams.free});
         return this.processInternalLink(link);
       }
     });
@@ -1246,14 +1303,77 @@ export class InternalLinkProcessor {
     highlightMenuControl(toggle, key);
   }
 
+  /**
+   * A link of `type` with what its address carries: the parameters an address spells come first, so none of them
+   * (`_=…`) chooses what the link is, and a caller puts what the client knows of it (`masked`) after them too
+   */
   private makeLink<T extends INTERNAL_LINK_TYPE>(type: T, uriParams: Omit<InternalLinkTypeMap[T], '_'>) {
     return {
-      _: type,
-      ...uriParams
+      ...uriParams,
+      _: type
     } as any as InternalLinkTypeMap[T];
   }
 
-  public processMessageLink = (link: InternalLink.InternalLinkMessage) => {
+  /**
+   * A link's `?free=<code>`, spent on the user it names, as Android does: their chat opens whatever the answer, and a
+   * moment later says whether their message fee is gone for us. A link of one's own only opens the own chat.
+   */
+  private async importNoPaidMessagesToken(managers: AppManagers, user: User.user, token: string) {
+    const peerId = user.id.toPeerId(false);
+    if(user.pFlags.self) {
+      return appImManager.setInnerPeer({peerId});
+    }
+
+    // the account the link was opened in: once the tab has left it, the link goes no further
+    const session = getManagersSession(managers);
+    let error: ApiError;
+    try {
+      await managers.appUsersManager.importNoPaidMessagesToken(user.id, token);
+    } catch(err) {
+      error = err as ApiError;
+    }
+
+    if(isSessionLeaving(session)) return;
+    await appImManager.setInnerPeer({peerId});
+    // the toast speaks of the chat, so it comes once the chat is there
+    await pause(NO_PAID_TOKEN_TOAST_DELAY);
+    if(isSessionLeaving(session)) return;
+    if(error) {
+      toastNew({langPackKey: error.type?.startsWith('USER_') ? 'NoPaidMessagesToken.UserInvalid' : 'NoPaidMessagesToken.Invalid'});
+      return;
+    }
+
+    toastNew({
+      langPackKey: 'NoPaidMessagesToken.Imported',
+      langPackArguments: [await wrapPeerTitle({peerId, onlyFirstName: true})]
+    });
+  }
+
+  /**
+   * `t.me/<username>?free=<code>`: the code removes the message fee of the user it names; the rest of the link is not
+   * looked at. A name that is not a user's is "no account", as on Android.
+   */
+  private async useNoPaidMessagesToken(link: InternalLink.InternalLinkMessage) {
+    const managers = bindManagersToSession(this.managers);
+    const peer = await this.resolveLinkUsername(link.domain, managers);
+    if(!peer) {
+      return;
+    }
+
+    if(peer._ !== 'user') {
+      toastNew({langPackKey: 'NoUsernameFound'});
+      return;
+    }
+
+    await this.importNoPaidMessagesToken(managers, peer, link.free);
+  }
+
+  public processMessageLink = async(link: InternalLink.InternalLinkMessage) => {
+    const managers = bindManagersToSession(this.managers);
+    if(link.free) {
+      return this.useNoPaidMessagesToken(link);
+    }
+
     if(link.game) {
       return this.shareGame(link);
     }
@@ -1261,7 +1381,11 @@ export class InternalLinkProcessor {
     if(link.startgroup !== undefined || link.startchannel !== undefined) {
       const requestedRights = parseBotAdminRights(link.admin);
       const scope = getBotAddToChatScope(link, requestedRights);
-      return this.managers.appUsersManager.resolveUsername(link.domain).then(async(peer) => {
+      return this.resolveLinkUsername(link.domain, managers).then(async(peer) => {
+        if(!peer) {
+          return;
+        }
+
         if(peer._ === 'user' && peer.pFlags.bot) {
           await showAddBotToChat({
             botId: peer.id as BotId,
@@ -1273,8 +1397,6 @@ export class InternalLinkProcessor {
         }
 
         await appImManager.openUsername({userName: link.domain});
-      }, (err: ApiError) => {
-        this.showUsernameResolveError(err);
       });
     }
 
@@ -1290,7 +1412,7 @@ export class InternalLinkProcessor {
       startParam: link.start,
       stack: link.stack,
       threadId,
-      mediaTimestamp: link.t && +link.t,
+      mediaTimestamp: parseLinkVideoTimestamp(link.t),
       text: link.text,
       wholeAlbum: link.single === undefined
     });
@@ -1356,7 +1478,7 @@ export class InternalLinkProcessor {
     const chatId = link.channel.toChatId();
     const userId = link.channel.toUserId();
 
-    const {chat, isBotforum, user} = await namedPromises({
+    let {chat, isBotforum, user} = await namedPromises({
       chat: managers.appChatsManager.getChat(chatId),
       isBotforum: managers.appUsersManager.isBotforum(userId),
       user: managers.appUsersManager.getUser(userId)
@@ -1369,18 +1491,28 @@ export class InternalLinkProcessor {
         toastNew({langPackKey: 'LinkNotFound'});
         throw err;
       }
+
+      // * the channel the server has just named; one the user is not in has no post to show (tdesktop's
+      // * resolveChannelById)
+      chat = await managers.appChatsManager.getChat(chatId);
+      if(chat?._ !== 'channel') {
+        toastNew({langPackKey: 'LinkNotFound'});
+        return;
+      }
     }
 
     const postId = +link.post;
     const threadId = link.thread ? +link.thread : undefined;
+    const commentId = link.comment ? +link.comment : undefined;
 
     return appImManager.op({
       peer: chat || user,
       lastMsgId: postId,
       threadId,
+      commentId,
       pollOption: link.option,
       stack: link.stack,
-      mediaTimestamp: link.t && +link.t,
+      mediaTimestamp: parseLinkVideoTimestamp(link.t),
       wholeAlbum: link.single === undefined
     });
   };
@@ -1390,7 +1522,8 @@ export class InternalLinkProcessor {
   };
 
   public processJoinChatLink = (link: InternalLink.InternalLinkJoinChat) => {
-    return this.managers.appChatInvitesManager.checkChatInvite(link.invite).then(async(chatInvite) => {
+    const managers = bindManagersToSession(this.managers);
+    return managers.appChatInvitesManager.checkChatInvite(link.invite).then(async(chatInvite) => {
       if(chatInvite._ === 'chatInviteAlready' ||
         chatInvite._ === 'chatInvitePeek'/*  && chatInvite.expires > tsNow(true) */) {
         // `open` (not `setInnerPeer`) so a forum routes through `op` and opens the topics tab
@@ -1425,35 +1558,59 @@ export class InternalLinkProcessor {
 
       return showJoinChatInvitePopup(link.invite, chatInvite as any);
     }, (err: ApiError) => {
-      if(err.type === 'INVITE_HASH_EXPIRED') {
-        toastNew({langPackKey: 'InviteExpired'});
-      }
+      // * an expired link has a toast of its own; any other refusal of it (INVITE_HASH_INVALID: mistyped, cut short) is
+      // * a dead link too, as tdesktop says on a 400 - with lng_group_invite_bad_link, the string it shows for a video
+      // * chat's dead link as well (VoiceChat.LinkInvalid here). Anything else (MIDDLEWARE: the end of the account
+      // * session) says nothing, as before
+      toastLinkRefused(err, err.type === 'INVITE_HASH_EXPIRED' ? 'InviteExpired' : 'VoiceChat.LinkInvalid', managers);
     });
   };
 
-  public processVoiceChatLink = async(link: InternalLink.InternalLinkVoiceChat) => {
-    const openPeerId = (peerId: PeerId) => {
-      if(appImManager.chat.peerId !== peerId) {
-        return appImManager.setInnerPeer({peerId});
+  /**
+   * A chat's video chat or live stream: t.me/<chat>?videochat (?voicechat, ?livestream), tg://resolve?domain=…&videochat,
+   * and tg://voicechat?chat_id=…&id=…, the address the "video chat" of a call's service message carries. The chat is
+   * opened first; a link then joins only the call running there, the one it names, never a new one, and only once
+   * asked (`joinCallFromLink`, as tdesktop's joinVoiceChatFromLink). Only the service message's own anchor joins as
+   * the chat's Join button does (tdesktop GroupCallClickHandler): the same address can come from anywhere.
+   */
+  public processVoiceChatLink = async(
+    link: InternalLink.InternalLinkVoiceChat,
+    options?: {fromServiceMessage?: boolean}
+  ) => {
+    let peerId: PeerId;
+    if(link.chat_id !== undefined) {
+      if(!IS_GROUP_CALL_SUPPORTED || !link.id) {
+        return;
       }
-    };
 
-    if(link.livestream !== undefined) {
-      const peer = await this.managers.appUsersManager.resolveUsername(link.domain);
-      const peerId = peer.id.toPeerId(true);
-      await openPeerId(peerId);
-      return appImManager.joinLiveStream(peerId);
-    }
+      peerId = link.chat_id.toPeerId(true);
+    } else if(link.domain) {
+      const peer = await this.resolveLinkUsername(link.domain);
+      if(!peer) {
+        return;
+      }
 
-    if(!IS_GROUP_CALL_SUPPORTED) {
+      // * a call is a chat's: a user's link is the user's (tdesktop shows the peer)
+      if(peer._ === 'user') {
+        return appImManager.openUsername({userName: link.domain});
+      }
+
+      peerId = peer.id.toPeerId(true);
+    } else {
       return;
     }
 
-    if(link.id) {
-      const peerId = link.chat_id.toPeerId(true);
-      await openPeerId(peerId);
+    if(appImManager.chat.peerId !== peerId) {
+      await appImManager.setInnerPeer({peerId});
+    }
+
+    if(options?.fromServiceMessage) {
       return appImManager.joinGroupCall(peerId, link.id);
     }
+
+    // * ?voicechat=<hash>: a speaker invite, which the join hands over (tdesktop PeerByLinkInfo::voicechatHash)
+    const inviteHash = link.livestream ?? link.videochat ?? link.voicechat;
+    return appImManager.joinCallFromLink(peerId, link.id, inviteHash || undefined);
   };
 
   // t.me/call/<slug> handler. Hand the slug to `appImManager.joinConference`,
@@ -1487,14 +1644,15 @@ export class InternalLinkProcessor {
    * the link is text inside a bubble, and the bubble is what identifies it.
    */
   private getClickedMessageSenderPeerId(element?: HTMLElement, event?: Event) {
+    const target = getEventTargetElement(event);
     const stamped = element?.dataset?.fromId ||
-      findUpAttribute(event?.target as HTMLElement, 'data-from-id')?.dataset.fromId;
+      (target && findUpAttribute(target, 'data-from-id'))?.dataset.fromId;
     if(stamped) {
       return stamped.toPeerId();
     }
 
     const bubble = findUpClassName(element, 'bubble') ||
-      findUpClassName(event?.target as HTMLElement, 'bubble');
+      (target && findUpClassName(target, 'bubble'));
     const chat = appImManager.chat;
     if(!bubble || !chat || bubble.dataset.peerId !== '' + chat.peerId) {
       return;
@@ -1534,7 +1692,13 @@ export class InternalLinkProcessor {
   };
 
   public processUserPhoneNumberLink = (link: InternalLink.InternalLinkUserPhoneNumber) => {
-    return this.managers.appUsersManager.resolvePhone(link.phone).then((user) => {
+    const managers = bindManagersToSession(this.managers);
+    return managers.appUsersManager.resolvePhone(link.phone).then((user): Promise<unknown> => {
+      // `t.me/+<phone>?free=<code>`: the code removes the message fee of the user the number names
+      if(link.free) {
+        return this.importNoPaidMessagesToken(managers, user as User.user, link.free);
+      }
+
       return appImManager.setInnerPeer({
         peerId: user.id.toPeerId(false),
         text: link.text
@@ -1547,8 +1711,18 @@ export class InternalLinkProcessor {
   };
 
   public processInvoiceLink = (link: InternalLink.InternalLinkInvoice) => {
+    const {slug} = link;
     const managers = bindManagersToSession(this.managers);
-    return managers.appPaymentsManager.getInputInvoiceBySlug(link.slug).then((inputInvoice) => {
+    // * an account session's own: another's, or the same account's once switched back to, opens its own form
+    const session: object = getSessionOf(managers) || this;
+    let invoicesBySlug = this.invoicesBySession.get(session);
+    if(!invoicesBySlug) this.invoicesBySession.set(session, invoicesBySlug = new Map());
+    let opening = invoicesBySlug.get(slug);
+    if(opening) {
+      return opening;
+    }
+
+    opening = managers.appPaymentsManager.getInputInvoiceBySlug(slug).then((inputInvoice) => {
       return managers.appPaymentsManager.getPaymentForm(inputInvoice).then((paymentForm) => {
         // const message: Message.message = {
         //   _: 'message',
@@ -1573,6 +1747,12 @@ export class InternalLinkProcessor {
         throw err;
       });
     });
+
+    // * kept as long as the form is (tdesktop's process lives as long as its panel): until it ends - every form does,
+    // * one that could not be made too - or does not open
+    invoicesBySlug.set(slug, opening);
+    const ended = opening.then(paymentFinished);
+    return forgetSettledRequest(invoicesBySlug, slug, opening, ended);
   };
 
   public processAttachMenuBotLink = async(link: InternalLink.InternalLinkAttachMenuBot) => {
@@ -1602,10 +1782,9 @@ export class InternalLinkProcessor {
     const attachMenuBot = await appImManager.toggleBotInAttachMenu(user.id, true);
 
     if(link.choose) {
-      type ChooseType = typeof link['choose'];
-      const choose = link.choose.split('+') as ChooseType[];
+      const choose = splitBotLinkList(link.choose) as TelegramChoosePeerType[];
       const verifyMap: {
-        [type in ChooseType]: AttachMenuPeerType['_']
+        [type in TelegramChoosePeerType]: AttachMenuPeerType['_']
       } = {
         bots: 'attachMenuPeerTypeBotPM',
         users: 'attachMenuPeerTypePM',
@@ -1641,17 +1820,22 @@ export class InternalLinkProcessor {
       botId
     };
 
+    // * a link that does not show where it leads asks before it launches an app, whatever the user did with the bot
+    // * before (Android's launch alert for a hidden link to an app): the answer is kept, so openWebApp does not ask
+    // * again, and it holds for the account it was asked on only - nothing opens once the tab is leaving it
+    const confirmIfMasked = async() => {
+      if(!link.masked) return true;
+      await appImManager.confirmBotWebView({botId, ignoreConfirmedState: true});
+      return !isSessionLeaving(getManagersSession(managers));
+    };
+
     if(!link.appname) {
       if(!user.pFlags.bot_has_main_app) {
         toastNew({langPackKey: 'Alert.BotAppDoesntExist'});
         return;
       }
 
-      if(link.masked) {
-        await appImManager.confirmBotWebViewInner({
-          botId
-        });
-      }
+      if(!(await confirmIfMasked())) return;
 
       appImManager.chat.openWebApp({
         ...commonOptions,
@@ -1671,6 +1855,12 @@ export class InternalLinkProcessor {
       } else {
         throw err;
       }
+    }
+
+    // * a bot of the attachment menu is asked about before it is added, so a refusal adds nothing; being in the menu
+    // * says the user added the bot once, not that they mean to open whatever app a link names now
+    if(user.pFlags.bot_attach_menu && !(await confirmIfMasked())) {
+      return;
     }
 
     const attachMenuBot = user.pFlags.bot_attach_menu && await appImManager.toggleBotInAttachMenu(botId, true);
@@ -1717,8 +1907,8 @@ export class InternalLinkProcessor {
 
   public processStoryLink = async(link: InternalLink.InternalLinkStory) => {
     const managers = bindManagersToSession(this.managers);
-    const event = window.event;
-    const bubble = findUpClassName(event.target as HTMLElement, 'bubble');
+    const target = getEventTargetElement(window.event);
+    const bubble = target && findUpClassName(target, 'bubble');
     if(bubble && bubble.classList.contains('story')) {
       simulateClickEvent(bubble.querySelector('.media-container').querySelector('img, video'));
       return;
@@ -1766,7 +1956,11 @@ export class InternalLinkProcessor {
   public processBoostLink = async(link: InternalLink.InternalLinkBoost) => {
     let peerId = link.channel ? link.channel.toPeerId(true) : undefined;
     if(peerId === undefined) {
-      const chat = await this.managers.appUsersManager.resolveUsername(link.domain) as Chat;
+      const chat = await this.resolveLinkUsername(link.domain) as Chat;
+      if(!chat) {
+        return;
+      }
+
       peerId = chat.id.toPeerId(true);
     }
 
@@ -1788,7 +1982,20 @@ export class InternalLinkProcessor {
   };
 
   public processBusinessChatLink = async(link: InternalLink.InternalLinkBusinessChat) => {
-    const resolved = await this.managers.appBusinessManager.resolveBusinessChatLink(link.slug);
+    const managers = bindManagersToSession(this.managers);
+    let resolved: Awaited<ReturnType<typeof managers.appBusinessManager.resolveBusinessChatLink>>;
+    try {
+      resolved = await managers.appBusinessManager.resolveBusinessChatLink(link.slug);
+    } catch(err) {
+      // * a link that is broken or has expired says so (tdesktop on a 400, Android's BusinessLinkInvalid); the end of
+      // * the account session it was opened in stops it without a word
+      if(toastLinkRefused(err as ApiError, 'BusinessLinkInvalid', managers)) {
+        return;
+      }
+
+      throw err;
+    }
+
     appImManager.setInnerPeer({
       peerId: resolved.peerId,
       text: resolved.message,
@@ -1873,7 +2080,11 @@ export class InternalLinkProcessor {
   };
 
   public processStarGiftCollectionLink = async(link: InternalLink.InternalLinkStarGiftCollection) => {
-    const peer = await this.managers.appUsersManager.resolveUsername(link.domain);
+    const peer = await this.resolveLinkUsername(link.domain);
+    if(!peer) {
+      return;
+    }
+
     const peerId = peer.id.toPeerId(peer._ !== 'user');
     if(appImManager.chat.peerId !== peerId) {
       await appImManager.setInnerPeer({peerId});
@@ -1887,7 +2098,11 @@ export class InternalLinkProcessor {
   };
 
   public processStoryAlbumLink = async(link: InternalLink.InternalLinkStoryAlbum) => {
-    const peer = await this.managers.appUsersManager.resolveUsername(link.domain);
+    const peer = await this.resolveLinkUsername(link.domain);
+    if(!peer) {
+      return;
+    }
+
     const peerId = peer.id.toPeerId(peer._ !== 'user');
     const albumId = +link.id;
 
@@ -1915,7 +2130,8 @@ export class InternalLinkProcessor {
 
   /**
    * Someone's "My QR code" link: the server makes its owner a contact and names them; a token that
-   * has expired, or a user who is gone, is a dead link (tdesktop's `resolveContactToken`).
+   * has expired, or a user who is gone, is a dead link (tdesktop's `resolveContactToken`). With
+   * `?free=<code>` the code is spent on them before their chat opens, as Android does.
    */
   public processContactTokenLink = async(link: InternalLink.InternalLinkContactToken) => {
     const managers = bindManagersToSession(this.managers);
@@ -1925,6 +2141,10 @@ export class InternalLinkProcessor {
     if(!user || user._ !== 'user' || user.pFlags.deleted) {
       toastNew({langPackKey: 'ContactLinkInvalid'});
       return;
+    }
+
+    if(link.free) {
+      return this.importNoPaidMessagesToken(managers, user, link.free);
     }
 
     return appImManager.setInnerPeer({peerId: user.id.toPeerId(false)});
@@ -1949,7 +2169,7 @@ export class InternalLinkProcessor {
       }).catch(noop);
     }
 
-    this.showOpenUrlAlert(element);
+    confirmOpenLink(element);
   };
 
   public processInstantViewLink = (link: InternalLink.InternalLinkInstantView) => {

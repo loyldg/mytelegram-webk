@@ -140,6 +140,111 @@ Either way every `rootScope.managers` call is answered from
   fixture without being marked `fixtureOnly` — that mark is what keeps live mode
   from quietly showing made-up data.
 
+### Widget sandbox
+
+HTML widgets — messages whose media is `messageMediaWidget` (layer 233), a zlib stream of
+the widget's source — run on widget-sandbox v0.6.5, vendored in `src/vendor/widget-sandbox`
+(its `UPSTREAM.md` lists tweb's own changes, with the measurements behind them). In every
+browser the engine runs **off the page's thread** (the `worker` transport): one engine
+worker per page runs every widget, each in a copy of a QuickJS VM (wasm) warmed once there
+(a few milliseconds and ~5 MB a widget), with its validator beside it; the page only applies
+what the widget draws to a shadow root and answers its layout queries. The widget's code
+waits for those answers without knowing — JSPI where the engine has it (Chromium, Safari),
+an asyncify build of the same QuickJS elsewhere (Firefox;
+`src/vendor/widget-sandbox-quickjs/scripts/asyncify.mjs`). Nothing of a widget's own code
+may run on the page's thread: keep new work for it in the engine worker. The engine in the
+page (`inline`, also what a page without workers gets), a worker per widget (`sab`) and
+the engine in an iframe (`frame`) are debug switches; `sab` needs a cross-origin isolated
+page, which the dev server gives Chromium for a page opened with `?isolate=1`
+(`Document-Isolation-Policy`).
+
+**The time over a widget.** With no caption below the widget (none, or one shown above it) the message's time is
+drawn over the widget's bottom corner, as over a photo, and the widget is told the band and the corner the time takes
+(the content safe area: `env(safe-area-inset-*)` and `TelegramWidget.contentSafeAreaInset` in the widget,
+`lib/widgetSandbox/safeArea.ts` here); the widget sandbox's Time switch draws it the same way.
+
+**A widget enters its bubble drawn.** While the bubble is built the widget runs its first
+task in a hidden copy of the bubble — the same classes and inline styles from the chat's
+bubbles column down, laid out at the column's width (`components/widgetSandbox/staging.ts`)
+— and the chat waits for that (the bubble's `loadPromises`; the start waits until the chat
+waits, by when the classes that set the bubble's width are on it). The frame moves into the
+bubble in the moment it enters (a custom element's `connectedCallback`), so the chat lays
+the bubble out — and keeps its scroll — with the widget's content and height already in
+it. That holds for the widgets in sight; the chat waits for no other. An opening chat counts
+its first screen with each widget's height known in advance (`lib/widgetSandbox/sizing.ts`:
+the bot's, else the one it reported when it last ran at this width and text size, kept per
+message on the account's disk beside the widgets' storage (`lib/widgetSandbox/heights.ts`), else the lowest a
+widget is), counts again as the widgets it
+waits for report theirs, and lets go of one whose message falls out of sight; a bubble that
+goes in out of sight (the rest of the page, history loaded by scrolling) keeps the widget's
+place at that height and the widget starts a screen before it comes into view
+(`WidgetBlock`'s `lazy`). A height change above the screen keeps what is on screen in
+place: the chat's scroller does not anchor its content by itself. A widget that starts
+again where its picture is (shown after it was parked, new HTML) starts hidden over the
+picture and takes its place once it has drawn. Past
+`MAX_LIVE_WIDGETS` the widgets hidden the longest keep their last picture without an
+engine (`WidgetHost.suspend()`) and come back to life when shown.
+
+The client side follows upstream's `docs/client-checklist.md`: the bubble
+(`components/chat/bubbles.ts`, `components/widgetSandbox/widgetBlock.tsx`) sizes the
+widget from the bot's `width` / `height` (200 px minimum width, heights in 50…600,
+clipped), passes the bubble's colours as the theme (an outgoing bubble of a gradient that
+holds a widget is of one colour, the one the gradient shows most: `.bubble.is-out.widget-message`,
+`--message-out-gradient-solid-color`), confirms every external link with
+the whole URL (`lib/widgetSandbox/actions.ts`) and keeps each message's Web Storage on
+disk (`appWidgetsManager`, deleted with the message, the history, the account and on
+Clear cache). Rendering is on unless the server's app config says `web_widgets_disabled`
+(`isWidgetRenderingEnabled`); `localStorage['tweb-widgets'] = '0'` turns it off in a browser.
+
+A widget is fixed code plus changeable state. The bubble hands it the message's chat
+state and shared state and the server's flags as they are (`lib/widgetSandbox/messageWidget.ts`);
+the bot's edits of the state (`updateMessageWidgetData`, or an edit of a supergroup's post)
+reach the running widget through the bubble's edit path (`WidgetHost.setData`, nothing
+restarts); its requests go out like a callback button's press
+(`appWidgetsManager.getBotWidgetQueryAnswer`); a shared widget (`widget_id`) that watches its
+shared state is polled while in view, through one message per `widget_id` at the server's
+period (`lib/widgetSandbox/publicData.ts`); and a message with `can_query` shows the network
+marker in its time, which explains itself on a tap or hover. A height change on screen
+keeps the edge the widget chose (`setResizeAnchor`) where it is. Widgets get no Gram Wallet
+yet, so the client passes no `context.wallet`: `TelegramWidget.wallet` is null and the
+framework refuses wallet calls and requests for the wallet (`onWallet`, the wallet window
+and `with_wallet` come with the wallet's side of it).
+
+A widget's DOM lives in the app's page, so `index.html` carries a Content-Security-Policy
+that keeps markup from reaching the network (images, media, fonts and style sheets only
+from the app, `data:` and `blob:`; no form submissions, no plugins). Frames, scripts and
+connections are not restricted: mini apps, games and payment forms are third-party
+frames. A new feature that loads an image, a font or a media file from another host
+has to go through the app (as Telegram's files do, by MTProto into `blob:`) or widen the
+policy deliberately. Instant View's HTML embeds are written into `public/embed.html`
+(a sandboxed frame without `allow-same-origin`), not a `srcdoc` frame, which would
+inherit the policy.
+
+They have a sandbox of their own on the popup sandbox's panel and mock environment:
+`?widgets=1` on a dev or preview build (the preview's built bundle included), or over a
+running app: Settings → Experimental → Widget Sandbox, `(await widgetSandbox()).show()`.
+It lists every fixture widget (`src/lib/widgetSandbox/fixtures/`, a copy of part of
+upstream's corpus, all of its attack corpus and its conformance set, and tweb's bench
+widgets and two attacks of its own) and shows the one picked
+— or, in the **All in a row** view, every listed widget one after another, scrolled
+(filter first: each one starts). The engine (worker / inline / sab / frame), sab's
+renderer and the worker's suspension (JSPI / asyncify) and number of engine workers switch
+live; what widgets ask the client for (a link, a t.me link, a haptic) is listed in the
+panel instead of done, and their storage lives in memory. A mock bot answers their
+requests, and a mock Gram Wallet their wallet calls (the Wallet switch: none, or a window
+the user confirms or declines, or a wallet that refuses). The **Bench** view measures
+every engine this browser can run against the others on the same widgets
+(`lib/widgetSandbox/bench.ts`: starts, a batch, animations, script work, layout queries,
+a large DOM, memory where the browser tells it) and gives the table as Markdown.
+`window.widgetSandbox()` drives it from a script (`open`, `setView`, `setRenderer`,
+`setTransport`, `setSuspend`, `setEngines`, `setWidth`, `setTheme`, `actions`, `bench`),
+and also puts fixture widgets into the open chat as messages nobody sent (`inject()`: all
+of them; `inject(name, {width, height})` with the bot's size). It is
+covered by `e2e/popupSandboxWidgets.spec.ts`, part of `pnpm test:popups`, which also runs
+the whole attack corpus against a canary on a port of the checkout's own
+(`e2e/widgetCanary.mts`, started by the popups config, whose servers aim the corpus,
+written for 127.0.0.1:9999, at it).
+
 ### Bubble sandbox
 
 A bubble of the open chat put in any state by click, as many times as it takes
@@ -484,6 +589,20 @@ const stream = await getStream({video, audio});
 
 For the standard call-tuned video/audio constraints (which already inject the selected device), build them with `getVideoConstraints()` / `getAudioConstraints()` from the same folder; otherwise pass your own constraints and `getStream` handles acquisition + device fallback.
 
+### Opus DRED in calls
+
+Calls carry Opus DRED (Deep REDundancy) as Telegram for iOS does, through frame transforms
+(`src/lib/calls/opusDred`; libopus 1.6.1 with DRED and its weights in `src/vendor/opus-dred`, built
+by `scripts/vendor-opus-dred/build.sh`). The browser's encoder knows nothing of DRED: the call's
+microphone sender re-encodes each of its packets with DRED (`dredSender.ts`), and each incoming
+audio receiver rebuilds lost packets from the DRED of the next one, playing them late in the packets
+that follow (`dredReceiver.ts` — a browser takes no packets from a transform but those it received).
+A voice chat's transforms run in `opusDred.worker.ts`, a conference's in its encryption worker, on
+the plaintext. So a transform goes on a call's audio sender and receivers where the e2e one does:
+before the first frame (`OpusDredCall.attachSend` / `attachReceive`), and a new place that creates
+an audio sender or receiver needs it too. The switches are the server's (`opusDredSettings.ts`);
+the call log has a line of what DRED did every 30 s.
+
 ### Object URLs (`blob:`)
 
 Shared blob URLs (thumbnails, avatars, backgrounds — anything minted by the
@@ -674,8 +793,10 @@ import {Message, Chat, User, InputPeer} from '@layer';
   and the shape it shares with the flight, `components/chat/bubbleShape`, the bubble
   sandbox, `components/bubbleSandbox`, and the outgoing gradient drawn once for the list,
   `components/chat/outgoingGradientUnion`), `test:react:app` a reaction chosen in a
-  message's menu flying to its place (`components/chat/reactionFlight`), `test:calls` the calls'
-  noise suppressor (`lib/calls/noiseSuppression`), `test:memory:app` what a long
+  message's menu flying to its place (`components/chat/reactionFlight`), `test:theme:app` a chat's
+  theme picker (`components/chat/themeChooser`), `test:calls` the calls'
+  noise suppressor (`lib/calls/noiseSuppression`) and Opus DRED (`lib/calls/opusDred`; its call
+  between two peer connections needs the machine's network interfaces), `test:memory:app` what a long
   session leaves in memory (caches, players, registries, the workers), `test:hot:app` (with `test:popups`, and
   `test:calls`, whose worklet runs the registry) the dev server's hot updates (`scripts/hot-*.mjs`,
   `@helpers/hotRegistry`, `@helpers/hotModule`). A change none
@@ -683,7 +804,7 @@ import {Message, Chat, User, InputPeer} from '@layer';
   ran, and what was skipped and why.
 - **Heavy runs wait their turn on a shared machine.** Every Playwright run and a
   full `vitest run` take their workers from one budget for the whole machine —
-  75% of the CPUs, shared by every checkout and worktree
+  90% of the CPUs, shared by every checkout and worktree
   (`scripts/test-queue.sh`) — so suites from parallel sessions run one after
   another instead of starving each other into timeouts. A run may print
   `[test-queue] … waits for its turn` and sit there: start suites in the
@@ -691,6 +812,14 @@ import {Message, Chat, User, InputPeer} from '@layer';
   `bash scripts/test-queue.sh`. A Playwright run narrowed to some files or
   tests gets at most 4 workers unless `--workers` says otherwise, so a few of
   them share the machine; vitest on a few files does not queue at all.
+  Such a small run may also start out of turn, beside the budget, while the
+  run at the head of the queue could not start anyway and the machine is
+  measured idle — CPUs and memory alike: a full run holds its workers for its
+  whole life, and most of it leaves them idle. The head still starts as soon as
+  the runs in the budget leave it room, beside the small ones
+  (`TWEB_TEST_QUEUE_BACKFILL=0` keeps a run in its turn).
+  Trying the queue itself out goes on a queue of its own
+  (`TWEB_TEST_QUEUE_DIR`), never on the machine's.
   The full run of a release build (`node build.js`) goes ahead of every
   waiting run, though never ahead of a running one
   (`TWEB_TEST_QUEUE_PRIORITY=1` — that build's alone, never set it for a
@@ -865,6 +994,31 @@ client, whose RTL support is incomplete.
   in both directions and fails on a box that does not stand mirrored, and checks
   that a value slider runs from the right.
 
+## The changelog is for the people who use the app
+
+`CHANGELOG.md` (English) and `CHANGELOG_ru.md` (Russian) are read by people who
+use Telegram, not by developers. A version's section is the post about it in
+@WebK_en / @WebK_ru, a rich message with a clip under each feature. Its
+headlines with their leads are the short message each account gets once, in its
+"Telegram" chat, when its client updates to the version (`generate_changelog.js`
+→ `public/changelogs/` → `apiUpdatesManager`); the section ends with a link to
+the post. The version line in the main menu links to the file. It is not a
+commit log:
+
+- It says what people can do now and what works better for them, in the app's
+  own names for things. No code, files, internals, protocol terms or bug links,
+  and nothing that is off by default or that only developers see.
+  `src/tests/changelog.test.ts` turns away the obvious technical words.
+- What has not been announced yet waits under `### Unreleased` at the top of
+  both files. Before a Build (`node build.js`), bring it up to date with the
+  commits since its last update and commit it with the Build. A version bump
+  (`node build.js <version>`) turns it into that version's section, and refuses
+  to bump the version without it. Before that, `scripts/changelog-draft.mjs`
+  sends it as a draft to a private channel for review; moving it to the public
+  channels is the user's, never a session's. The shape, the style and the steps
+  are in the `changelog` skill (`.claude/skills/changelog/SKILL.md`).
+- `public/changelogs/` is generated from these files; never edit it by hand.
+
 ## What NOT to Do
 
 (Style rules are in "Code Style"; the import-alias, `invokeApi`-from-UI, and
@@ -901,7 +1055,7 @@ pnpm test:editor:e2e:full  # the same in Firefox and WebKit too (~4 min)
 pnpm test:a11y     # Axe matrix, keyboard interop, contrast, media editor, stories (~2 min)
 pnpm test:a11y:full  # the same, with the story sweep in all four themes (~4 min; always on CI)
 pnpm test:focus    # keyboard focus is VISIBLE — sandbox stories + the sign-in screens (~50 s)
-pnpm test:focus:app  # the same, for the signed-in client (needs PLAYWRIGHT_BASE_URL)
+pnpm test:focus:app  # the same, for the signed-in client (needs PLAYWRIGHT_BASE_URL of a test-DC preview; refuses any other)
 pnpm test:a11y:app   # Axe past the login screen (needs PLAYWRIGHT_BASE_URL)
 pnpm test:idle:app   # the profile sidebar goes idle once open, and slides in with its profile filled (needs PLAYWRIGHT_BASE_URL)
 pnpm test:peek:app   # holding a photo peeks at it: chat, rich message, shared media (needs PLAYWRIGHT_BASE_URL)
@@ -909,7 +1063,8 @@ pnpm test:viewer:app # the media viewer: its place and header, a step pressed mi
 pnpm test:edit:app   # an edited message changes where it stands: its background goes from its old box to its new one, the old text gives way to the new one (cut by the background as it shrinks), the messages it moves go there without a step, all moved by the compositor and nothing left after; at the reduced level the text only gives way where it stands; a message out of sight just changes; a streamed answer moves the list up a line at a time without a step; in a theme of a gradient the outgoing bubbles at rest are drawn by one piece of it for the chat, on the very pixels their own pieces draw and with no layer for each, one that changes has its own while it does, custom emoji are seen over either, and the bubbles a scroll down to a message coming at the end brings into sight are of the gradient at once; the bubble sandbox walks a message through every state it has — its reactions coming and going (none shown twice), their counts, a reply (a quoting one stretching with its mark, one whose quote comes late), buttons, a forward, media, a photo's caption going and coming and a pin shown changing too — and puts it back (sends to Saved Messages, edits and deletes; needs PLAYWRIGHT_BASE_URL)
 pnpm test:react:app  # a reaction picked in a message's menu flies from where it was picked, up over it and down onto its sticker in the message (hidden till it lands), on the very box the sticker is drawn in, moved by the compositor and nothing left after; the reaction plays in its place only as it lands; a pick that takes it off and the reduced level fly nothing (in this tab only: the chat's sendReaction is replaced, nothing reaches Telegram; needs PLAYWRIGHT_BASE_URL)
 pnpm test:send:app   # a sent message flies out of the composer and lands on its bubble, on the very pixels it is drawn on, moved by the compositor (nothing of it restyled while it flies) while the list makes room smoothly; its custom emoji fly with it, drawn where they stand; a sticker or a GIF from the panel and the big emoji fly themselves, held still on the frame they were chosen at; nothing flies at the reduced level (sends to Saved Messages and deletes; needs PLAYWRIGHT_BASE_URL)
-pnpm test:calls      # the calls' noise suppressor: RNNoise in its AudioWorklet, in Chromium (~30 s)
+pnpm test:theme:app  # a chat's theme picker previews a theme instead of the composer, Escape puts it back (needs PLAYWRIGHT_BASE_URL)
+pnpm test:calls      # the calls' noise suppressor (RNNoise in its AudioWorklet) and Opus DRED on a call between two peer connections, in Chromium (~60 s)
 pnpm test:memory:app # a session played several times: no isolate's heap, DOM or renderer allocator keeps growing, idle lottie heaps go back (needs PLAYWRIGHT_BASE_URL of a --static preview; ~7 min)
 pnpm test:hot:app    # every module a signed-in boot loads, run again as a hot update does: no false reload (needs PLAYWRIGHT_BASE_URL)
 ```
@@ -966,11 +1121,16 @@ painted and invisible. It waits for nothing by the clock: each stop runs the
 transitions it set off to their end and waits for the control to hold still.
 Findings come with cropped before/after screenshots, so judge them by eye
 rather than trusting the heuristic. The signed-in half needs
-an authorized preview:
+an authorized preview, and `test:focus:app` one of an account on the test
+servers (a master seed with `"isTest": 1`, see `scripts/start-preview.sh`): it
+opens every Settings screen and presses their rows, Privacy included, so on any
+other page it refuses before it walks anything:
 
 ```bash
+# test-seed.json: a master seed in tmp/ of an account on the test DCs; focus-test: an id no other account's preview had
+TWEB_MASTER_SEED=test-seed.json bash scripts/start-preview.sh --detach --id focus-test    # prints the URL, say http://localhost:9005
+PLAYWRIGHT_BASE_URL=http://localhost:9005 pnpm test:focus:app    # the URL it printed
 bash scripts/start-preview.sh --detach    # prints the URL, say http://localhost:9001
-PLAYWRIGHT_BASE_URL=http://localhost:9001 pnpm test:focus:app
 PLAYWRIGHT_BASE_URL=http://localhost:9001 pnpm test:a11y:app
 ```
 
@@ -1002,7 +1162,7 @@ Re-create the Codex symlinks on a new machine (run from the repo root):
 
 ```bash
 mkdir -p ~/.codex/skills ~/.codex/prompts
-for s in graphify run-build tg-port-feature tweb-bugs tweb-mtproto-debug; do
+for s in changelog graphify run-build tg-port-feature tweb-bugs tweb-mtproto-debug; do
   ln -sfn "$(pwd)/.claude/skills/$s" ~/.codex/skills/$s
 done
 for c in planner task refactor-popup-procedural; do

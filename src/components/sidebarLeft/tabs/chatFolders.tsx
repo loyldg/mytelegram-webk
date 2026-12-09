@@ -13,7 +13,6 @@ import LottiePlayer from '@lib/lottie/lottiePlayer';
 import {FOLDER_ID_ALL, FOLDER_ID_ARCHIVE, REAL_FOLDERS} from '@appManagers/constants';
 import Sortable from '@helpers/dom/sortable';
 import whichChild from '@helpers/dom/whichChild';
-import indexOfAndSplice from '@helpers/array/indexOfAndSplice';
 import showLimitPopup from '@components/popups/limit';
 import {joinDeepPath} from '@helpers/object/setDeepProperty';
 import wrapFolderTitle from '@components/wrappers/folderTitle';
@@ -54,6 +53,9 @@ const ChatFolders: Component = () => {
   const tagsShown = useFolderTagsShown();
 
   const filtersRendered: {[filterId: number]: FolderRow} = {};
+  // * the folders' order as the storage last gave it: a row is drawn asynchronously, so the order that places a new
+  // * folder can come before its row does
+  let filtersOrder: number[];
   const suggestedRows = new Set<FolderRow>();
   let animation: LottiePlayer;
   let loadAnimationPromise: ReturnType<LottieLoader['waitForFirstFrame']>;
@@ -66,7 +68,7 @@ const ChatFolders: Component = () => {
 
   const renderFolder = async(
     dialogFilter: DialogFilterSuggested | MyDialogFilter,
-    container?: HTMLElement,
+    container?: HTMLElement | DocumentFragment,
     row?: FolderRow,
     append?: boolean
   ) => {
@@ -163,7 +165,7 @@ const ChatFolders: Component = () => {
         }
       }
 
-      (container || (isSuggested ? suggestedContent : list)).append(rowContainer);
+      container.append(rowContainer);
       row = {
         container: rowContainer,
         title,
@@ -196,19 +198,22 @@ const ChatFolders: Component = () => {
       row.color[1](getFolderTagColor(filter));
     }
 
-    const div = row.container;
-
     if(append) {
-      const localId = (filter as MyDialogFilter).localId;
-      if(localId !== undefined) {
-        // ! header will be at 0 index
-        positionElementByIndex(div, div.parentElement || container, localId);
-      } else if(container) {
-        container.append(div);
-      }
+      positionFolderRows();
     }
 
     return row;
+  };
+
+  // * the rows in the folders' order; one the order does not name yet stays after them, as the storage puts a new folder last
+  const positionFolderRows = () => {
+    let idx = 0;
+    filtersOrder?.forEach((filterId) => {
+      const row = filtersRendered[filterId];
+      if(row) {
+        positionElementByIndex(row.container, list, idx++);
+      }
+    });
   };
 
   const toggleAllChats = () => {
@@ -226,18 +231,36 @@ const ChatFolders: Component = () => {
     return filtersLength < limit;
   };
 
-  const getSuggestedFilters = () => {
-    return tab.managers.filtersStorage.getSuggestedDialogsFilters().then(async(suggestedFilters) => {
-      setSuggestedHidden(!suggestedFilters.length);
-      suggestedRows.forEach((row) => {
-        row.dispose();
-        row.container.remove();
-      });
-      suggestedRows.clear();
+  const removeRow = (row: FolderRow) => {
+    row.dispose();
+    row.container.remove();
+  };
 
+  // * asked again on every change of a folder. An answer is drawn aside and takes the place of the rows shown once it is
+  // * drawn whole: one that a newer ask overtakes meanwhile is dropped, and the rows shown stay until the newer is drawn
+  const suggestedAsks = tab.middlewareHelper.get().create();
+  const getSuggestedFilters = () => {
+    suggestedAsks.clean();
+    const middleware = suggestedAsks.get();
+    return tab.managers.filtersStorage.getSuggestedDialogsFilters().then(async(suggestedFilters) => {
+      if(!middleware()) {
+        return;
+      }
+
+      const drawn = document.createDocumentFragment();
+      const rows: FolderRow[] = [];
       for(const filter of suggestedFilters) {
-        const row = await renderFolder(filter);
-        suggestedRows.add(row);
+        // * one whose title cannot be drawn is left out (renderFolder has let go of it), and the others are shown
+        const row = await renderFolder(filter, drawn).catch((): FolderRow => undefined);
+        if(row) rows.push(row);
+        if(!middleware()) {
+          rows.forEach(removeRow);
+          return;
+        }
+
+        if(!row) {
+          continue;
+        }
 
         const button = row.buttonRight;
         attachClickEvent(button, async(e) => {
@@ -257,14 +280,19 @@ const ChatFolders: Component = () => {
 
           tab.managers.filtersStorage.createDialogFilter(f, true).then(() => {
             suggestedRows.delete(row);
-            row.dispose();
-            row.container.remove();
+            removeRow(row);
             setSuggestedHidden(suggestedContent.childElementCount === 1);
           }).finally(() => {
             button.removeAttribute('disabled');
           });
         }, {listenerSetter: row.listenerSetter});
       }
+
+      setSuggestedHidden(!rows.length);
+      suggestedRows.forEach(removeRow);
+      suggestedRows.clear();
+      rows.forEach((row) => suggestedRows.add(row));
+      suggestedContent.append(drawn);
     });
   };
 
@@ -315,6 +343,7 @@ const ChatFolders: Component = () => {
 
     const loadPromises: Promise<any>[] = [];
     const renderFiltersPromise = p.filters.then(async(filters) => {
+      filtersOrder ??= filters.map((filter) => filter.id);
       for(const filter of filters) {
         if(filter.id === FOLDER_ID_ARCHIVE) {
           continue;
@@ -342,12 +371,14 @@ const ChatFolders: Component = () => {
     });
 
     tab.listenerSetter.add(rootScope)('filter_delete', (filter) => {
+      // * a folder made later may get the deleted one's id (the storage gives the highest + 1): it is a new folder, last
+      // * until an order names it
+      filtersOrder = filtersOrder?.filter((filterId) => filterId !== filter.id);
       const filterRendered = filtersRendered[filter.id];
       if(filterRendered) {
         getSuggestedFilters();
 
-        filterRendered.dispose();
-        filterRendered.container.remove();
+        removeRow(filterRendered);
         delete filtersRendered[filter.id];
       }
 
@@ -355,11 +386,8 @@ const ChatFolders: Component = () => {
     });
 
     tab.listenerSetter.add(rootScope)('filter_order', (order) => {
-      order.filter((filterId) => !!filtersRendered[filterId]).forEach((filterId, idx) => {
-        const filterRendered = filtersRendered[filterId];
-        const container = filterRendered.container;
-        positionElementByIndex(container, container.parentElement, idx + 1); // ! + 1 due to header
-      });
+      filtersOrder = order;
+      positionFolderRows();
     });
 
     tab.listenerSetter.add(rootScope)('premium_toggle', () => {
@@ -386,19 +414,16 @@ const ChatFolders: Component = () => {
       list: list,
       middleware: tab.middlewareHelper.get(),
       onSort: (prevIdx, newIdx) => {
-        let order: number[] = [];
+        const order: number[] = [];
         for(const filterId in filtersRendered) {
           const row = filtersRendered[filterId];
           const idx = whichChild(row.container);
           order[idx] = +filterId;
         }
 
-        order = order.filter((filterId) => filterId !== undefined);
-        if(!rootScope.premium) {
-          indexOfAndSplice(order, FOLDER_ID_ALL);
-        }
-
-        tab.managers.filtersStorage.updateDialogFiltersOrder(order);
+        // * the rows stay where they were dragged to while the order is saved: a row drawn meanwhile is placed by it
+        filtersOrder = order.filter((filterId) => filterId !== undefined);
+        tab.managers.filtersStorage.updateDialogFiltersOrder(filtersOrder);
       },
       scrollable: tab.scrollable
     });

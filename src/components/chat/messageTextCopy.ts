@@ -2,6 +2,7 @@ import type {TextWithEntities} from '@layer';
 import {bindActiveWindowListener} from '@helpers/appWindow';
 import {extractText, getTextSkip, TextSegment} from '@helpers/dom/textHighlight';
 import prepareTextWithEntitiesForCopying from '@helpers/prepareTextWithEntitiesForCopying';
+import getElementOfNode from '@helpers/dom/getElementOfNode';
 import {sliceTextWithEntities} from '@lib/richTextProcessor/sliceTextWithEntities';
 
 // the message text an element draws, read when it is copied from
@@ -11,14 +12,14 @@ const sources: WeakMap<Node, MessageTextSource> = new WeakMap();
 const SOURCE_ATTRIBUTE = 'data-message-text-source';
 
 // what a bubble draws among the text that is not a part of it
-const NOT_TEXT = '.time';
+export const NOT_TEXT = '.time';
 
 /**
  * Where each drawn piece stands in the message's text. A line break that the layout draws as the
  * edge of a block (a quote, a code block) is in the text only, a code block's header and the time
  * in the drawing only. Nothing when the two part: a translation shown in place of the text, say.
  */
-function alignDrawnText(element: HTMLElement, text: string) {
+export function alignDrawnText(element: HTMLElement, text: string) {
   const drawn = extractText(element, getTextSkip(`.code-header, ${NOT_TEXT}`), {sourceText: true});
   const pieces: TextSegment[] = [];
   let position = 0;
@@ -35,7 +36,7 @@ function alignDrawnText(element: HTMLElement, text: string) {
 }
 
 /** The offset in the text of a selection's boundary: one between pieces goes to the side it bounds */
-function getTextOffset(pieces: TextSegment[], node: Node, offset: number, isEnd: boolean) {
+export function getTextOffset(pieces: TextSegment[], node: Node, offset: number, isEnd: boolean) {
   const point = node.ownerDocument.createRange();
   point.setStart(node, offset);
   let previous: TextSegment;
@@ -67,23 +68,96 @@ function getTextOffset(pieces: TextSegment[], node: Node, offset: number, isEnd:
   return previous?.end ?? 0;
 }
 
-/** Whether all a range takes beyond `element` is the time: the rest of a bubble (a reply) is the browser's to copy */
-function isBeyondOnlyTime(range: Range, element: Element) {
-  const beyond = element.ownerDocument.createRange();
-  // no text, and nothing drawn otherwise: an emoji's image, a custom emoji, a picture
-  const isBlank = () => {
-    const contents = beyond.cloneContents();
-    contents.querySelectorAll(NOT_TEXT).forEach((time) => time.remove());
-    return !contents.textContent.trim() && !contents.querySelector('img, canvas, video, svg, [data-sticker-emoji]');
-  };
+// what draws something of a text without letters: an emoji's image, a custom emoji, a picture, a formula (one may draw
+// none: \rule)
+const DRAWN = 'img, canvas, video, svg, [data-sticker-emoji], [data-inline-math], [data-block-math]';
 
+/** Whether a range draws nothing of a text: no letters (the time aside), nothing of `DRAWN` */
+function isRangeBlank(range: Range) {
+  const contents = range.cloneContents();
+  contents.querySelectorAll(NOT_TEXT).forEach((time) => time.remove());
+  return !contents.textContent.trim() && !contents.querySelector(DRAWN);
+}
+
+/** Whether all a range takes beyond `element` is the time: the rest of a bubble (a reply) is the browser's to copy */
+export function isBeyondOnlyTime(range: Range, element: Element) {
+  const beyond = element.ownerDocument.createRange();
   // an end set before the start collapses the range: nothing is taken on that side
   beyond.setStart(range.startContainer, range.startOffset);
   beyond.setEnd(element, 0);
-  if(!isBlank()) return false;
+  if(!isRangeBlank(beyond)) return false;
   beyond.setStart(element, element.childNodes.length);
   beyond.setEnd(range.endContainer, range.endOffset);
-  return isBlank();
+  return isRangeBlank(beyond);
+}
+
+/**
+ * what follows a message's text inside its element and is no part of it: the time, the reactions, what draws
+ * nothing (the clearfix after the time) - but a line break, which is the text's
+ */
+const isTextTail = (node: Node) => {
+  if(node.nodeType !== node.ELEMENT_NODE) return !node.textContent.trim();
+  const element = node as Element;
+  return element.matches(NOT_TEXT) ||
+    getComputedStyle(element).userSelect === 'none' ||
+    (element.tagName !== 'BR' && !element.textContent.trim() && !element.matches(DRAWN) && !element.querySelector(DRAWN));
+};
+
+/** A selection cut to `element`, its end brought back from past the text onto its end (a triple click ends a last line after the time) */
+function cutSelectionTo(range: Range, element: HTMLElement) {
+  const cut = range.cloneRange();
+  if(!element.contains(cut.startContainer)) {
+    cut.setStart(element, 0);
+  }
+
+  if(!element.contains(cut.endContainer)) {
+    cut.setEnd(element, element.childNodes.length);
+  }
+
+  const {endContainer} = cut;
+  if(endContainer.nodeType === endContainer.ELEMENT_NODE) {
+    let offset = cut.endOffset;
+    while(offset > 0 && isTextTail(endContainer.childNodes[offset - 1])) --offset;
+    // * an end set before the start collapses the range: nothing of the text is selected
+    cut.setEnd(endContainer, offset);
+  }
+
+  return cut;
+}
+
+/** A message's text element and the selection cut to it */
+export type SingleTextSelection = {element: HTMLElement, range: Range};
+
+/**
+ * The one element of `selector` (a message's text) a selection takes anything from, and the selection cut
+ * to it: nothing when it takes from more than one, or from none. A triple click selects a line by the
+ * elements around it — an end on the element itself, after its time too, or on what follows it, the next
+ * message included — and a drag can go on into the time, so the element is looked for from both ends (and
+ * between them when neither end is in one), and taken when all the selection has beyond it is blank or the
+ * time. One pass: a second element with anything selected in it ends the search.
+ */
+export function getSingleTextSelection(range: Range, selector: string): SingleTextSelection | undefined {
+  const ends = new Set<HTMLElement>();
+  for(const node of [range.startContainer, range.endContainer]) {
+    const element = getElementOfNode(node)?.closest<HTMLElement>(selector);
+    if(element) ends.add(element);
+  }
+
+  // * the elements between the ends are looked at in order, as long as the search goes on
+  const candidates: Iterable<HTMLElement> = ends.size ?
+    ends :
+    getElementOfNode(range.commonAncestorContainer)?.querySelectorAll<HTMLElement>(selector) ?? [];
+
+  let found: SingleTextSelection;
+  for(const element of candidates) {
+    if(!range.intersectsNode(element)) continue;
+    const cut = cutSelectionTo(range, element);
+    if(isRangeBlank(cut)) continue;
+    if(found) return;
+    found = {element, range: cut};
+  }
+
+  return found && isBeyondOnlyTime(range, found.element) ? found : undefined;
 }
 
 /** The element drawing the one message text a selection is in */
@@ -93,11 +167,7 @@ function getSelectedSource(range: Range) {
   }
 
   // or wider, inside one message: a triple click takes its whole element, a drag goes on into the time
-  const getBubble = (node: Node) => (node.nodeType === node.ELEMENT_NODE ? node as Element : node.parentElement)?.closest('.bubble');
-  const bubble = getBubble(range.startContainer);
-  if(!bubble || bubble !== getBubble(range.endContainer)) return;
-  const elements = Array.from(bubble.querySelectorAll(`[${SOURCE_ATTRIBUTE}]`)).filter((element) => range.intersectsNode(element));
-  return elements.length === 1 && isBeyondOnlyTime(range, elements[0]) ? elements[0] : undefined;
+  return getSingleTextSelection(range, `[${SOURCE_ATTRIBUTE}]`)?.element;
 }
 
 /**
@@ -109,14 +179,8 @@ function getSelectedSource(range: Range) {
  * copies as before.
  */
 function onCopy(e: ClipboardEvent) {
-  const selection = (e.currentTarget as Document).getSelection();
-  // several ranges (Firefox's Ctrl+drag) are the browser's to copy: one is all this takes
-  if(e.defaultPrevented || !e.clipboardData || selection?.rangeCount !== 1 || selection.isCollapsed) {
-    return;
-  }
-
-  const range = selection.getRangeAt(0);
-  const element = getSelectedSource(range);
+  const range = getCopiedRange(e);
+  const element = range && getSelectedSource(range);
   const source = element && sources.get(element)();
   const pieces = source?.text && alignDrawnText(element as HTMLElement, source.text);
   if(!pieces) {
@@ -129,11 +193,26 @@ function onCopy(e: ClipboardEvent) {
     return;
   }
 
-  const {text, html} = prepareTextWithEntitiesForCopying(
+  writeCopy(e, prepareTextWithEntitiesForCopying(
     sliceTextWithEntities(source.text, source.entities, start, end, {keepCut: true})
-  );
-  e.clipboardData.setData('text/plain', text);
-  e.clipboardData.setData('text/html', html);
+  ));
+}
+
+/** The one range a copy takes, while the copy is still this client's to make */
+export function getCopiedRange(e: ClipboardEvent) {
+  const selection = (e.currentTarget as Document).getSelection();
+  // several ranges (Firefox's Ctrl+drag) are the browser's to copy: one is all this takes
+  if(e.defaultPrevented || !e.clipboardData || selection?.rangeCount !== 1 || selection.isCollapsed) {
+    return;
+  }
+
+  return selection.getRangeAt(0);
+}
+
+/** Makes the copy `copied`, instead of the browser's own of what is drawn */
+export function writeCopy(e: ClipboardEvent, copied: {text: string, html: string}) {
+  e.clipboardData.setData('text/plain', copied.text);
+  e.clipboardData.setData('text/html', copied.html);
   e.preventDefault();
 }
 

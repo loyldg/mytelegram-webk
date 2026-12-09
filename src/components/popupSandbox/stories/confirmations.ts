@@ -7,6 +7,8 @@
  */
 
 import noop from '@helpers/noop';
+import rootScope from '@lib/rootScope';
+import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
 import showPeerPopup from '@components/popups/peer';
 import {defineStories} from '../registry';
 
@@ -195,7 +197,90 @@ defineStories('Confirmations', [
       const {default: showConvertToGigagroupPopup} = await import('@components/popups/convertToGigagroup');
       showConvertToGigagroupPopup(ctx.peer('group').toChatId()).catch(noop);
     }
-  }
+  },
+  {
+    id: 'requestPeer/confirm/plain',
+    title: 'Send a group to a bot',
+    open: async(ctx) => {
+      const {showRequestPeerConfirmation} = await import('@components/popups/requestPeer');
+      showRequestPeerConfirmation({
+        peerType: {_: 'requestPeerTypeChat', pFlags: {}},
+        requestingPeerId: ctx.peer('bot'),
+        requestedPeerIds: [ctx.peer('supergroup')]
+      }).catch(noop);
+    }
+  },
+  {
+    id: 'requestPeer/confirm/addBot',
+    title: 'Send groups to a bot — the bot joins the one it is not in',
+    open: async(ctx) => {
+      const {showRequestPeerConfirmation} = await import('@components/popups/requestPeer');
+      showRequestPeerConfirmation({
+        peerType: {_: 'requestPeerTypeChat', pFlags: {bot_participant: true}},
+        requestingPeerId: ctx.peer('bot'),
+        requestedPeerIds: [ctx.peer('group'), ctx.peer('supergroup')],
+        botChatIds: [ctx.peer('group').toChatId()]
+      }).catch(noop);
+    }
+  },
+  {
+    id: 'requestPeer/confirm/adminRights',
+    title: 'Send a channel to a bot — the bot becomes its admin',
+    open: async(ctx) => {
+      const {showRequestPeerConfirmation} = await import('@components/popups/requestPeer');
+      showRequestPeerConfirmation({
+        peerType: {
+          _: 'requestPeerTypeBroadcast',
+          pFlags: {},
+          bot_admin_rights: {
+            _: 'chatAdminRights',
+            pFlags: {change_info: true, post_messages: true, delete_messages: true, other: true, add_admins: true}
+          }
+        },
+        requestingPeerId: ctx.peer('bot'),
+        requestedPeerIds: [ctx.peer('channel')]
+      }).catch(noop);
+    }
+  },
+  {
+    id: 'requestPhone/bot',
+    title: 'Share the phone number with a bot',
+    open: async(ctx) => {
+      const {default: requestPhone} = await import('@components/requestPhone');
+      requestPhone({managers: bindManagersToSession(rootScope.managers), peerId: ctx.peer('bot')}).catch(noop);
+    }
+  },
+  {
+    // A mini app's bot the user blocked: the question says it will be unblocked too (Android's)
+    id: 'requestPhone/blockedBot',
+    title: 'Share the phone number with a blocked bot (mini app)',
+    managers: {
+      appProfileManager: {isUserBlocked: () => true}
+    },
+    open: async(ctx) => {
+      const {default: requestPhone} = await import('@components/requestPhone');
+      requestPhone({managers: bindManagersToSession(rootScope.managers), peerId: ctx.peer('bot'), unblockBot: true}).catch(noop);
+    }
+  },
+  ...([
+    // The question before a link whose text is not its address (a masked link, a widget's)
+    ['openUrl', 'Open a link whose address was not shown', 'https://telegram.org/blog'],
+    // ... and an address made to hide its host: a long login in front of it, a long tail after it
+    ['openUrl/longAddress', 'Open a link — an address that hides its host',
+      'https://telegram.org:' + 'AUTHENTICATION-'.repeat(50) + '@attacker.example/?' + 'AUTHENTICATION-'.repeat(50)]
+  ] as const).map(([id, title, url]) => ({
+    id,
+    title,
+    open: async() => {
+      const [{default: confirmOpenUrl}, {default: setBlankToAnchor}] = await Promise.all([
+        import('@components/popups/confirmOpenUrl'),
+        import('@lib/richTextProcessor/setBlankToAnchor')
+      ]);
+      const anchor = setBlankToAnchor(document.createElement('a'));
+      anchor.href = url;
+      confirmOpenUrl(anchor);
+    }
+  }))
 ]);
 
 // The sandbox reloads on an edit anyway (watchForEdits). Accepting here keeps an edit of a popup this story imports

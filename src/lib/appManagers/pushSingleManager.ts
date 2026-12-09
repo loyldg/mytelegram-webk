@@ -1,5 +1,6 @@
 import {MOUNT_CLASS_TO} from '@config/debug';
 import deepEqual from '@helpers/object/deepEqual';
+import forgetFailedRequest from '@helpers/forgetFailedRequest';
 import base64ToBytes from '@helpers/string/base64ToBytes';
 import {AccountRegisterDevice, AccountUnregisterDevice} from '@layer';
 import appManagersManager from '@appManagers/appManagersManager';
@@ -19,6 +20,7 @@ import bytesFromHex from '@helpers/bytes/bytesFromHex';
 import rootScope from '@lib/rootScope';
 
 export type PushKey = {
+  accountNumber: ActiveAccountNumber,
   key: Uint8Array,
   id: Uint8Array,
   idBase64?: string
@@ -40,14 +42,14 @@ export class PushSingleManager {
   }
 
   private getKeys(): Promise<PushKey[]> {
-    return this.keys ??= Promise.all([
+    return this.keys ??= forgetFailedRequest(Promise.all([
       DeferredIsUsingPasscode.isUsingPasscode(),
       this.getLoggedInAccounts()
     ]).then(([isUsingPasscode, accounts]) => {
       return Promise.all(accounts.map(({accountNumber}) => {
         return this.getKeyForAccountNumber(accountNumber, isUsingPasscode);
       }));
-    });
+    }), () => this.keys, () => this.keys = undefined);
   }
 
   private async getKeyForAccountNumber(accountNumber: ActiveAccountNumber, isUsingPasscode: boolean): Promise<PushKey> {
@@ -62,11 +64,20 @@ export class PushSingleManager {
     .replace(/=+$/, '')
     .slice(0, -1);
 
-    return {key: key, id: keyId, idBase64: keyIdBase64};
+    return {accountNumber, key: key, id: keyId, idBase64: keyIdBase64};
   }
 
+  // * each at its account's place, with a gap for a slot nobody is signed in to: the service worker tells the account
+  // * of an encrypted push by the place of its key
   public getKeysIdsBase64(): Promise<string[]> {
-    return this.getKeys().then((keys) => keys.map((key) => key.idBase64));
+    return this.getKeys().then((keys) => {
+      const keysIdsBase64: string[] = [];
+      for(const key of keys) {
+        keysIdsBase64[key.accountNumber - 1] = key.idBase64;
+      }
+
+      return Array.from(keysIdsBase64);
+    });
   }
 
   public registerAgain() {
@@ -209,7 +220,8 @@ export class PushSingleManager {
     const length = deserializer.fetchInt('length');
     const data = deserializer.fetchStringWithLength(length, 'data');
 
-    return JSON.parse(data);
+    // * the push is for the account whose key it was encrypted with, whatever it says: a click on it is checked by that
+    return {...JSON.parse(data), accountNumber: pushKey.accountNumber};
   }
 }
 

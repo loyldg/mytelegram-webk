@@ -1,5 +1,7 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import AppStoriesManager from '@appManagers/appStoriesManager';
+import {TimeManager} from '@lib/mtproto/timeManager';
+import {setDeviceClock} from '@/tests/helpers/deviceClock';
 import ApiManagerMethods from '@appManagers/apiManagerMethods';
 import {canCopyStoryLink} from '@appManagers/utils/stories/storyLink';
 import {copyPendingTextToClipboard} from '@helpers/clipboard';
@@ -70,7 +72,8 @@ function withServer(answer: (method: string, params: any) => any) {
     appChatsManager: {isBroadcast: () => true, isMegagroup: () => false, isInChat: () => false, saveApiChats: vi.fn((chats: Chat.channel[]) => chats.forEach(savePeer))},
     appMessagesManager: {saveMessageMedia: vi.fn()},
     appDocsManager: {saveDoc: (doc: any) => doc},
-    appMessagesIdsManager: {generateMessageId: (id: number) => id}
+    appMessagesIdsManager: {generateMessageId: (id: number) => id},
+    timeManager: new TimeManager()
   });
 
   return {manager, sent, dispatchEvent, peers, apiManager, sync};
@@ -301,8 +304,7 @@ describe('what the peers on screen have in stories', () => {
     manager.savePeerStories(peerStories(stranger, [{_: 'storyItemSkipped', id: 5, date: 105, expire_date: 2e9, pFlags: {}}], 0));
     expect(cache.stories).toEqual([5]);
 
-    vi.useFakeTimers({toFake: ['Date']});
-    vi.setSystemTime(2e12 + 1000);
+    setDeviceClock(2e9 + 1);
     (manager as any).checkExpired();
     vi.useRealTimers();
     expect(cache.stories).toEqual([]);
@@ -410,8 +412,7 @@ describe('what the peers on screen have in stories', () => {
     const expired = dispatchEvent.mock.calls.filter(([type]) => type === 'story_expired');
     expect(expired).toEqual([['story_expired', {peerId: stranger, id: 3}]]);
     // * at their expiry, the one already taken away is not told of again
-    vi.useFakeTimers({toFake: ['Date']});
-    vi.setSystemTime(2e12 + 1000);
+    setDeviceClock(2e9 + 1);
     (manager as any).checkExpired();
     vi.useRealTimers();
     const expiredIds = dispatchEvent.mock.calls.filter(([type]) => type === 'story_expired').map(([, data]) => data.id);
@@ -468,5 +469,103 @@ describe('a profile\'s stories, page by page', () => {
 
     expect(await page(manager.getPinnedStories(stranger, PAGE))).toEqual([35, 31, 40, 39, 38, 37, 36, 34, 33, 32, ...range(30, 11)]);
     expect(await page(manager.getPinnedStories(stranger, PAGE, 11))).toEqual(range(10, 1));
+  });
+});
+
+// * an updateStory is applied to the story wherever it is held (tdesktop: `Stories::apply` -> `parseAndApply`). A
+// * peer whose active stories are not held yet has them asked for - and those bring only the active ones: a story
+// * held from the profile, taken off it or changed (on another device, or one's own audience saved for an old one),
+// * kept its old self until a reload
+describe('a story changed while the peer\'s active stories are not held', () => {
+  // * the profile of a peer with no active story, its stories held
+  const withProfile = async() => {
+    const server = withServer((method) => method === 'stories.getPinnedStories' ?
+      {_: 'stories.stories', count: 3, stories: [3, 2, 1].map((id) => story(id, {pinned: true})), chats: [], users: []} :
+      {_: 'stories.peerStories', stories: peerStories(stranger, []), chats: [], users: []});
+    Object.assign((server.manager as any).apiUpdatesManager, {isInitialSync: () => false});
+    await server.manager.getPinnedStories(stranger, 30);
+    return server;
+  };
+
+  const update = (storyItem: StoryItem): Update.updateStory => ({_: 'updateStory', peer: peerOf(stranger), story: storyItem});
+
+  it('is changed where the profile holds it', async() => {
+    const {manager} = await withProfile();
+
+    (manager as any).onUpdateStory(update({...story(2, {pinned: true}), caption: 'changed'}));
+    expect(manager.getStoryByIdCached(stranger, 2)).toMatchObject({caption: 'changed'});
+  });
+
+  it('leaves the profile once taken off it', async() => {
+    const {manager} = await withProfile();
+
+    (manager as any).onUpdateStory(update(story(2)));
+    expect(manager.getPinnedStoriesCacheSnapshot(stranger).stories.map(({id}) => id)).toEqual([3, 1]);
+  });
+});
+
+// * The viewer asks again every minute for the stories it shows: any failed request took every one of them for
+// * deleted, and they were gone from the cache for good
+describe('a failed stories.getStoriesByID', () => {
+  it.each([
+    ['says nothing of a loaded story: it stays, the unknown and the skipped one go', 'INTERNAL_SERVER_ERROR', [2, 3]],
+    ['with no access to the channel any more, its stories go', 'CHANNEL_PRIVATE', [1, 2, 3]],
+    ['with the peer\'s stories gone for good, they go', 'STORIES_NEVER_CREATED', [1, 2, 3]]
+  ])('%s', async(_, type, deletedIds) => {
+    const {manager, dispatchEvent} = withServer(() => Promise.reject({type}));
+    const cache = manager.getPeerStoriesCache(channelPeer);
+    cache.storiesMap.set(1, story(1));
+    // * a placeholder has nothing to show, and the viewer waits on it
+    cache.storiesMap.set(3, {_: 'storyItemSkipped', id: 3, date: 103, expire_date: 2e9, pFlags: {}});
+    cache.stories.push(1, 3);
+
+    const [answer] = await Promise.all([
+      manager.getStoryById(channelPeer, 1, true),
+      manager.getStoryById(channelPeer, 2),
+      manager.getStoryById(channelPeer, 3)
+    ]);
+
+    expect([...cache.deleted]).toEqual(deletedIds);
+    // * the one who asked gets the story that stays
+    expect(answer).toEqual(deletedIds.includes(1) ? undefined : story(1));
+    const storyDeleted = dispatchEvent.mock.calls.some(([name, {id}]) => name === 'story_deleted' && id === 1);
+    expect(storyDeleted).toBe(deletedIds.includes(1));
+    expect(manager.getStoryByIdCached(channelPeer, 1)).toEqual(deletedIds.includes(1) ? undefined : story(1));
+  });
+
+  it('takes a story deleted while it was asked for as gone, though something put it back meanwhile', async() => {
+    const {manager} = withServer(() => Promise.reject({type: 'INTERNAL_SERVER_ERROR'}));
+    const cache = manager.getPeerStoriesCache(channelPeer);
+    cache.storiesMap.set(1, story(1));
+    cache.stories.push(1);
+
+    const answer = manager.getStoryById(channelPeer, 1, true);
+    // * the deletion comes while the request is out, and an older answer writes the story back
+    cache.deleted.add(1);
+
+    expect(await answer).toBeUndefined();
+    expect(cache.storiesMap.has(1)).toBe(false);
+  });
+
+  it('takes an expired story that is not pinned as gone, as before', async() => {
+    const {manager} = withServer(() => Promise.reject({type: 'INTERNAL_SERVER_ERROR'}));
+    const cache = manager.getPeerStoriesCache(channelPeer);
+    cache.storiesMap.set(1, {...story(1), expire_date: 1});
+    cache.storiesMap.set(2, {...story(2, {pinned: true}), expire_date: 1});
+    cache.stories.push(1, 2);
+
+    const [expired, pinned] = await Promise.all([manager.getStoryById(channelPeer, 1, true), manager.getStoryById(channelPeer, 2, true)]);
+    expect(expired).toBeUndefined();
+    expect(pinned).toEqual({...story(2, {pinned: true}), expire_date: 1});
+  });
+
+  it('keeps an expired story of the archive, where it is still shown', async() => {
+    const {manager} = withServer(() => Promise.reject({type: 'INTERNAL_SERVER_ERROR'}));
+    const cache = manager.getPeerStoriesCache(channelPeer);
+    cache.storiesMap.set(1, {...story(1), expire_date: 1});
+    cache.archiveStories.push(1);
+
+    expect(await manager.getStoryById(channelPeer, 1, true)).toEqual({...story(1), expire_date: 1});
+    expect(cache.deleted.has(1)).toBe(false);
   });
 });

@@ -14,7 +14,7 @@ import deepEqual from '@helpers/object/deepEqual';
 import IDBStorage from '@lib/files/idb';
 import {log, serviceMessagePort} from '@lib/serviceWorker/index.service';
 import {ServicePushPingTaskPayload} from '@lib/serviceWorker/serviceMessagePort';
-import {CURRENT_ACCOUNT_QUERY_PARAM} from '@lib/accounts/constants';
+import {setURLAccount} from '@lib/accounts/constants';
 import getClientAccount from '@lib/serviceWorker/clientAccounts';
 import DeferredIsUsingPasscode from '@lib/passcode/deferredIsUsingPasscode';
 import EncryptionKeyStore from '@lib/passcode/keyStore';
@@ -62,6 +62,10 @@ export type PushNotificationObject = {
 class SomethingGetter<T extends Database<any>, Storage extends Record<string, any>> {
   private cache: Partial<Storage> = {};
   private storage: IDBStorage<T>;
+  private latestWrite = new Map<keyof Storage, number>();
+  // * keys whose value the storage did not take (a failed write) or whose stored value is unknown (a failed read)
+  private unstored = new Set<keyof Storage>();
+  private writes = 0;
 
   constructor(
     db: T,
@@ -84,10 +88,17 @@ class SomethingGetter<T extends Database<any>, Storage extends Record<string, an
     }
 
     const promise = this.storage.get(key as string) as Promise<Storage[T]>;
-    return promise.then((value) => value, () => undefined as Storage[T]).then((value) => {
+    let failed = false;
+    return promise.then((value) => value, () => {
+      failed = true;
+      return undefined as Storage[T];
+    }).then((value) => {
       if(this.cache.hasOwnProperty(key)) {
         return this.cache[key];
       }
+
+      // * a fallback of a failed read says nothing about what is stored: the next set writes
+      failed && this.unstored.add(key);
 
       value ??= this.getDefault(key);
 
@@ -95,27 +106,23 @@ class SomethingGetter<T extends Database<any>, Storage extends Record<string, an
     });
   }
 
-  public getCached<T extends keyof Storage>(key: T) {
-    const value = this.get(key);
-    if(value instanceof Promise) {
-      throw 'no property';
-    }
-
-    return value;
-  }
-
   public async set<T extends keyof Storage>(key: T, value: Storage[T]) {
-    const cached = this.cache[key] ?? this.defaults[key];
-    if(deepEqual(cached, value)) {
+    // * what is stored is unknown until the first read answers: the default says nothing about it.
+    // * a value on its way to the storage is not written twice
+    if(this.cache.hasOwnProperty(key) && !this.unstored.has(key) && deepEqual(this.cache[key], value)) {
       return;
     }
 
     this.cache[key] = value;
+    this.unstored.delete(key);
+    const write = ++this.writes;
+    this.latestWrite.set(key, write);
 
     try {
-      this.storage.save(key as string, value);
+      await this.storage.save(key as string, value);
     } catch(err) {
-
+      // * stays in the cache for the worker, and the same value writes again (unless a newer write is on its way)
+      this.latestWrite.get(key) === write && this.unstored.add(key);
     }
   }
 }
@@ -247,26 +254,26 @@ function onPushEvent(event: PushEvent) {
     return;
   }
 
-  const keysIdsBase64 = getter.getCached('push_keys_ids_base64');
-  const keyIndex = keysIdsBase64?.findIndex((key) => p.startsWith(key)) ?? -1;
-  if(keyIndex === -1) {
-    log('no key');
-    event.waitUntil(handlePushNotificationObject(emptyNotification));
-    return;
-  }
+  // * with no tab open it is the push that starts the worker, and the keys are still being read from the disk then
+  event.waitUntil(Promise.resolve(getter.get('push_keys_ids_base64')).then((keysIdsBase64) => {
+    // * a slot nobody is signed in to has no key
+    const keyIndex = keysIdsBase64?.findIndex((key) => !!key && p.startsWith(key)) ?? -1;
+    if(keyIndex === -1) {
+      log('no key');
+      return handlePushNotificationObject(emptyNotification);
+    }
 
-  const keyIdBase64 = keysIdsBase64[keyIndex];
-  emptyNotification.accountNumber = keyIndex + 1 as ActiveAccountNumber;
-  emptyNotification.p = p;
-  emptyNotification.keyIdBase64 = keyIdBase64;
-  event.waitUntil(
-    serviceMessagePort.invoke('decryptPush', {p, keyIdBase64}, undefined, undefined, undefined, 1000)
+    const keyIdBase64 = keysIdsBase64[keyIndex];
+    emptyNotification.accountNumber = keyIndex + 1 as ActiveAccountNumber;
+    emptyNotification.p = p;
+    emptyNotification.keyIdBase64 = keyIdBase64;
+    return serviceMessagePort.invoke('decryptPush', {p, keyIdBase64}, undefined, undefined, undefined, 1000)
     .catch((err) => {
       log.error('decryptPush error', err);
       return emptyNotification;
     })
-    .then(handlePushNotificationObject)
-  );
+    .then(handlePushNotificationObject);
+  }));
 }
 
 async function isPasscodeLocked() {
@@ -289,7 +296,8 @@ function onNotificationClick(event: NotificationEvent) {
   const action = event.action as PushNotificationObject['action'];
   if(action === 'mute1d' && userInvisibleIsSupported()) {
     log('[SW] mute for 1d');
-    getter.set('push_mute_until', Date.now() + 86400e3);
+    // * the worker is stopped when the event is done: it waits for the write
+    event.waitUntil(getter.set('push_mute_until', Date.now() + 86400e3));
     return;
   }
 
@@ -348,8 +356,9 @@ function onNotificationClick(event: NotificationEvent) {
     setPendingNotification(data, clickId);
     if(ctx.clients.openWindow) {
       const url = new URL(settings.baseUrl || defaultBaseUrl);
-      if(data.accountNumber && data.accountNumber > 1) { // * set account number
-        url.searchParams.set(CURRENT_ACCOUNT_QUERY_PARAM, data.accountNumber + '');
+      // * the address is the last tab's, which may have shown another account; one not known leaves it as it is
+      if(data.accountNumber) {
+        setURLAccount(url, data.accountNumber);
       }
 
       return ctx.clients.openWindow(url);

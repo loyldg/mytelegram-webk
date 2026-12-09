@@ -7,7 +7,8 @@
 
 import {describe, expect, it, vi} from 'vitest';
 import '@helpers/peerIdPolyfill';
-import {AppGroupCallsManager} from '@appManagers/appGroupCallsManager';
+import {AppGroupCallsManager, CallRecordParams} from '@appManagers/appGroupCallsManager';
+import {TLDeserialization, TLSerialization} from '@lib/mtproto/tl_utils';
 import {
   DataJSON,
   GroupCall,
@@ -19,6 +20,7 @@ import {
   Updates
 } from '@layer';
 import deferred from './helpers/deferred';
+import getPeerId from '@appManagers/utils/peers/getPeerId';
 
 type JoinOptions = Parameters<AppGroupCallsManager['joinGroupCall']>[2];
 type CreateOptions = Parameters<AppGroupCallsManager['createConferenceCall']>[1];
@@ -1144,7 +1146,7 @@ describe('AppGroupCallsManager.editParticipant acceptance boundary', () => {
     const manager = makeManager({apiResponse: reply});
     Object.assign(manager as any, {
       groupCalls: new Map([['42', activeGroupCall('42', 'hash-42')]]),
-      rootScope: {dispatchEvent}
+      rootScope: {myId: 42 as PeerId, dispatchEvent}
     });
     (manager as any).apiManager.invokeApiSingle = vi.fn(() => rpc.promise);
     const originalParticipant = {
@@ -1554,6 +1556,29 @@ describe('AppGroupCallsManager participant rows', () => {
     manager.saveGroupCall({...activeGroupCall('count', 'hash'), participants_count: 3, version: 2});
     expect((manager.getGroupCall('count') as GroupCall.groupCall).participants_count).toBe(3);
   });
+
+  // The account is user 42 (makeManager). Only its own row, or a channel it joined a video chat as,
+  // is the one the account speaks with.
+  it('takes no other user\'s row for ours, whatever the row says', () => {
+    const manager = makeManager({apiResponse: buildUpdatesReply(null)});
+    manager.saveGroupCall(activeGroupCall('rows', 'hash'));
+    const channelRow: GroupCallParticipant = {...groupCallParticipant(0, 300, true), peer: {_: 'peerChannel', channel_id: 9}};
+
+    manager.saveApiParticipant('rows', groupCallParticipant(7, 100, true));
+    manager.saveApiParticipant('rows', groupCallParticipant(42, 200, true));
+    manager.saveApiParticipant('rows', channelRow);
+    manager.saveApiParticipants('rows', [{...groupCallParticipant(8, 400, true), pFlags: {self: true, muted: true}}]);
+
+    const cached = manager.getCachedParticipants('rows');
+    expect(cached.get(7 as PeerId).pFlags.self).toBeUndefined();
+    expect(cached.get(8 as PeerId).pFlags).toEqual({muted: true});
+    expect(cached.get(42 as PeerId).pFlags.self).toBe(true);
+    expect(cached.get((9).toPeerId(true)).pFlags.self).toBe(true);
+    const dispatched = ((manager as any).rootScope.dispatchEvent as ReturnType<typeof vi.fn>).mock.calls
+    .filter(([name]) => name === 'group_call_participant')
+    .map(([, {participant}]) => [getPeerId(participant.peer), !!participant.pFlags.self]);
+    expect(dispatched).toEqual([[7, false], [42, true], [(9).toPeerId(true), true], [8, false]]);
+  });
 });
 
 describe('AppGroupCallsManager RTMP state migrations', () => {
@@ -1607,5 +1632,60 @@ describe('AppGroupCallsManager RTMP state migrations', () => {
 
     await expect(manager._fetchRtmpState(call)).rejects.toMatchObject({type: 'CALL_MIGRATE_'});
     expect(invokeApi).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AppGroupCallsManager.startRecording', () => {
+  // What reaches the server: `video` and `video_portrait` share flags.2 of
+  // phone.toggleGroupCallRecord, and video_portrait=true is a vertical video.
+  async function sentRecordRequest(recordParams: CallRecordParams) {
+    const manager = makeManager({apiResponse: buildUpdatesReply(null)});
+    const call: InputGroupCall.inputGroupCall = {_: 'inputGroupCall', id: '1', access_hash: '2'};
+    await manager.startRecording(call, recordParams);
+
+    const [method, sentParams] = (manager as any).apiManager.invokeApi.mock.calls[0];
+    const serializer = new TLSerialization();
+    serializer.storeMethod(method, sentParams);
+    const deserializer = new TLDeserialization(serializer.getBuffer());
+    deserializer.fetchInt(); // method id
+    const flags = deserializer.fetchInt();
+    deserializer.fetchObject('InputGroupCall');
+    const title = flags & (1 << 1) ? deserializer.fetchString() : undefined;
+    const videoPortrait = flags & (1 << 2) ? deserializer.fetchBool() : undefined;
+    return {
+      start: !!(flags & (1 << 0)),
+      video: !!(flags & (1 << 2)),
+      title,
+      videoPortrait
+    };
+  }
+
+  it('records sound only when video is off, whatever orientation is picked', async() => {
+    for(const videoHorizontal of [true, false]) {
+      expect(await sentRecordRequest({name: '', recordVideo: false, videoHorizontal})).toEqual({
+        start: true,
+        video: false,
+        title: undefined,
+        videoPortrait: undefined
+      });
+    }
+  });
+
+  it('records a horizontal video when horizontal is picked', async() => {
+    expect(await sentRecordRequest({name: 'talk', recordVideo: true, videoHorizontal: true})).toEqual({
+      start: true,
+      video: true,
+      title: 'talk',
+      videoPortrait: false
+    });
+  });
+
+  it('records a vertical video when vertical is picked', async() => {
+    expect(await sentRecordRequest({name: '', recordVideo: true, videoHorizontal: false})).toEqual({
+      start: true,
+      video: true,
+      title: undefined,
+      videoPortrait: true
+    });
   });
 });

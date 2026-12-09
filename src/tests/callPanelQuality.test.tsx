@@ -6,7 +6,8 @@
  *   `Calls::SignalBars`, Android `VoIPTimerView` — counted in words for a screen reader;
  * - at no bars, iOS's weak-signal state: the "Weak network signal" pill and the warm palette
  *   (`PrivateCallScreen`: `quality <= 0.2`);
- * - "<name>'s battery is low" when the other side says so (tdesktop `createRemoteLowBattery`).
+ * - "<name>'s battery is low" when the other side says so (tdesktop `createRemoteLowBattery`);
+ * - and, closed while the call goes on, nothing of it keeps running: the duration's timer, the icons' animations.
  *
  * The pills never leave the DOM, so they stay hidden from assistive technology and announce
  * themselves through a status region while shown. How any of it looks is the sandbox stories'
@@ -19,7 +20,15 @@ import '@helpers/peerIdPolyfill';
 
 const mocks = vi.hoisted(() => ({
   dispose: undefined as (() => void) | undefined,
-  hide: undefined as ReturnType<typeof import('vitest').vi.fn> | undefined
+  hide: undefined as ReturnType<typeof import('vitest').vi.fn> | undefined,
+  groupCallPopupShown: false,
+  // * what the popup runs as it closes
+  onClose: undefined as (() => void) | undefined,
+  icons: [] as {destroyed: boolean}[]
+}));
+
+vi.mock('@components/groupCall/popupKind', () => ({
+  isGroupCallPopupShown: () => mocks.groupCallPopupShown
 }));
 
 vi.mock('@components/popups/indexTsx', async() => {
@@ -29,6 +38,7 @@ vi.mock('@components/popups/indexTsx', async() => {
   const PopupContext = createContext<any>();
 
   const PopupElement = (props: any) => {
+    mocks.onClose = props.onClose;
     const context = {
       middlewareHelper: getMiddleware(),
       hide: mocks.hide,
@@ -79,6 +89,11 @@ vi.mock('@helpers/animateValue', () => ({animateValue: () => () => {}}));
 vi.mock('@components/groupCall/microphoneIconMini', () => ({
   default: class GroupCallMicrophoneIconMini {
     public container = document.createElement('div');
+    public destroyed = false;
+    constructor() {
+      mocks.icons.push(this);
+    }
+
     public setState(_on?: boolean, _active?: boolean, onFrame?: () => void) {
       onFrame?.();
     }
@@ -87,7 +102,9 @@ vi.mock('@components/groupCall/microphoneIconMini', () => ({
       return {player: undefined as unknown};
     }
 
-    public destroy() {}
+    public destroy() {
+      this.destroyed = true;
+    }
   }
 }));
 
@@ -139,6 +156,16 @@ vi.mock('@components/animationIntersector', () => ({default: {checkAnimations: v
 vi.mock('@components/call/videoCanvasBlur', () => ({default: () => document.createElement('canvas')}));
 vi.mock('@components/call/settingsPopup', () => ({default: vi.fn()}));
 vi.mock('@components/toast', () => ({toastNew: vi.fn()}));
+vi.mock('@components/call/addPeopleToCall', () => ({default: vi.fn(async() => {})}));
+vi.mock('@environment/conferenceCallSupport', () => ({default: true}));
+vi.mock('@lib/calls/callsController', async() => {
+  const {default: EventListenerBase} = await import('@helpers/eventListenerBase');
+  return {default: new EventListenerBase()};
+});
+vi.mock('@lib/calls/groupCallsController', async() => {
+  const {default: EventListenerBase} = await import('@helpers/eventListenerBase');
+  return {default: new EventListenerBase()};
+});
 vi.mock('@lib/richTextProcessor/wrapEmojiText', () => ({
   default: (text: string) => document.createTextNode(text)
 }));
@@ -156,12 +183,22 @@ import I18n from '@lib/langPack';
 import CALL_STATE from '@lib/calls/callState';
 import {CallMediaState} from '@lib/calls/types';
 import showCallPopup from '@components/call';
+import CallDescriptionElement from '@components/call/description';
+import addPeopleToCall from '@components/call/addPeopleToCall';
+import callsController from '@lib/calls/callsController';
+import groupCallsController from '@lib/calls/groupCallsController';
+import {registerHotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
+
+const showOngoingCall = vi.fn();
+registerHotReloadGuard({showOngoingCall});
 
 const STRINGS: {[key: string]: string} = {
   'AccDescr.CallSignalStrength': 'Signal strength: %1$d of %2$d',
   'VoipWeakNetwork': 'Weak network signal',
   'VoipUserMicrophoneIsOff': '%s\'s microphone is off',
-  'Call.Toast.LowBattery': '%@\'s battery is low'
+  'Call.Toast.LowBattery': '%@\'s battery is low',
+  'ConferenceCall.Invite.Title': 'Add People',
+  'Call.Mute': 'Mute'
 };
 
 for(const key in STRINGS) {
@@ -186,6 +223,7 @@ class FakeCallInstance extends EventListenerBase<{
   public isSharingVideo = false;
   public isSharingScreen = false;
   public outputMediaState: CallMediaState;
+  public call: any;
 
   public get duration() {
     return 65;
@@ -234,9 +272,13 @@ class FakeCallInstance extends EventListenerBase<{
 
 let instance: FakeCallInstance;
 
-function open(options: {state?: CALL_STATE, signalBars?: number} = {}) {
+function open(options: {state?: CALL_STATE, signalBars?: number, isOutgoing?: boolean, conferenceSupported?: boolean} = {}) {
   instance = new FakeCallInstance();
   instance.connectionState = options.state ?? CALL_STATE.CONNECTED;
+  instance.isOutgoing = options.isOutgoing ?? true;
+  if(options.conferenceSupported) {
+    instance.call = {_: 'phoneCall', pFlags: {conference_supported: true}};
+  }
   instance.signalBars = options.signalBars;
   showCallPopup(instance as any);
 }
@@ -254,9 +296,12 @@ const shownGradient = () => [...panel().querySelectorAll<HTMLCanvasElement>('can
 
 beforeEach(() => {
   mocks.hide = vi.fn();
+  mocks.groupCallPopupShown = false;
+  showOngoingCall.mockClear();
 });
 
 afterEach(() => {
+  mocks.icons.length = 0;
   mocks.dispose?.();
   mocks.dispose = undefined;
   document.body.replaceChildren();
@@ -353,5 +398,113 @@ describe('call panel notices about the other side', () => {
     expect(pills).toHaveLength(3);
     expect(pills.every((element) => element.getAttribute('aria-hidden') === 'true')).toBe(true);
     expect(panel().querySelectorAll('.call-party-states [role="status"]')).toHaveLength(3);
+  });
+});
+
+describe('call panel Add People', () => {
+  const firstRowLabels = () => [...panel().querySelectorAll<HTMLElement>('.call-buttons.is-first .call-button-text')]
+  .map((label) => label.textContent);
+
+  it('stands right after the microphone when the call can become a conference', () => {
+    open({conferenceSupported: true});
+
+    const labels = firstRowLabels();
+    expect(labels.indexOf('Add People')).toBe(labels.indexOf('Mute') + 1);
+    expect(panel().classList).toContain('has-add-people');
+
+    const label = [...panel().querySelectorAll<HTMLElement>('.call-button-text')]
+    .find((element) => element.textContent === 'Add People');
+    panel().querySelector<HTMLButtonElement>(`button[aria-labelledby="${label.id}"]`).click();
+    expect(addPeopleToCall).toHaveBeenCalledWith(instance);
+  });
+
+  it('is offered to a call still being set up, which explains itself on a press', () => {
+    open({state: CALL_STATE.EXCHANGING_KEYS, conferenceSupported: true});
+    expect(firstRowLabels()).toContain('Add People');
+  });
+
+  it('is not there when the server does not allow it', () => {
+    open();
+    expect(firstRowLabels()).not.toContain('Add People');
+    expect(panel().classList).not.toContain('has-add-people');
+  });
+
+  it('is not there while an incoming call rings unanswered', () => {
+    open({state: CALL_STATE.PENDING, isOutgoing: false, conferenceSupported: true});
+    expect(firstRowLabels()).not.toContain('Add People');
+
+    instance.setState(CALL_STATE.EXCHANGING_KEYS);
+    expect(firstRowLabels()).toContain('Add People');
+  });
+});
+
+describe('call panel becoming a conference', () => {
+  const ours = {isClosing: false, id: 'ours'};
+  const theirs = {isClosing: false, id: 'theirs'};
+
+  // * Add People: ours is shown as the 1-on-1 ends here; then the other side's upgrade wins over it
+  function upgradeLosingToTheirs(oursPanelOpen: boolean) {
+    open({conferenceSupported: true});
+    (callsController as any).dispatchEvent('conferenceMigration', {instance, state: 'started'});
+    (groupCallsController as any).dispatchEvent('instance', ours, false);
+    expect(showOngoingCall).toHaveBeenCalledWith(ours);
+
+    mocks.groupCallPopupShown = oursPanelOpen;
+    (callsController as any).dispatchEvent('conferenceSuperseded', {instance, conference: ours});
+    mocks.groupCallPopupShown = false;
+    (groupCallsController as any).dispatchEvent('instance', theirs, false);
+    (callsController as any).dispatchEvent('conferenceMigration', {instance, state: 'completed'});
+  }
+
+  it('opens theirs in place of ours while the panel of ours is open', () => {
+    upgradeLosingToTheirs(true);
+    expect(showOngoingCall).toHaveBeenLastCalledWith(theirs);
+  });
+
+  it('leaves a panel the user closed closed', () => {
+    upgradeLosingToTheirs(false);
+    expect(showOngoingCall).not.toHaveBeenCalledWith(theirs);
+    expect(showOngoingCall).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('call panel closing', () => {
+  it('stops the duration ticking and lets the icons go, the call going on', () => {
+    const detach = vi.spyOn(CallDescriptionElement.prototype, 'detach');
+    open();
+    expect(mocks.icons.length).toBeGreaterThan(0);
+
+    mocks.onClose();
+    mocks.dispose();
+    mocks.dispose = undefined;
+    // * nothing updates a closed panel's description: its timer would tick for good, one more for every opening
+    expect(detach).toHaveBeenCalled();
+    expect(mocks.icons.every((icon) => icon.destroyed)).toBe(true);
+    detach.mockRestore();
+  });
+
+  it('leaves no duration ticking when the call changes while the panel fades out', () => {
+    // * the intervals started and not stopped
+    const ticking = new Set<number>();
+    const {setInterval, clearInterval} = window;
+    vi.spyOn(window, 'setInterval').mockImplementation(((...args: Parameters<typeof setInterval>) => {
+      const id = setInterval(...args);
+      ticking.add(id);
+      return id;
+    }) as typeof setInterval);
+    vi.spyOn(window, 'clearInterval').mockImplementation((id) => {
+      ticking.delete(id as number);
+      clearInterval(id);
+    });
+    open();
+
+    mocks.onClose();
+    // * the popup takes its content away a moment after it closes; the call goes on meanwhile
+    instance.setRemoteMediaState({muted: true});
+    mocks.dispose();
+    mocks.dispose = undefined;
+
+    expect(ticking.size).toBe(0);
+    vi.restoreAllMocks();
   });
 });

@@ -3,17 +3,20 @@ import {mkdir, writeFile} from 'node:fs/promises';
 import {dirname} from 'node:path';
 import {createSweepRecorder} from './focusPixels.helpers';
 import {clickVisible} from './accessibility.helpers';
+import {tabOntoChatListSearch} from './chatList.helpers';
 
 /*
  * The half of the client the popup sandbox cannot reach: the settings screens,
  * the sidebars, the menus and the conversation itself.
  *
- * It needs a signed-in client, so it runs against an authorized preview:
+ * It needs a signed-in client, so it runs against an authorized preview, and only one of an account on the test
+ * servers - AGENTS.md, under test:focus:app, shows how to start one.
  *
- *   bash scripts/start-preview.sh --detach    # prints the URL, say http://localhost:9001
- *   PLAYWRIGHT_BASE_URL=http://localhost:9001 pnpm exec playwright test e2e/focusPixelsApp.spec.ts
- *
- * Without one it skips rather than reporting a clean run it never made.
+ * Without one it skips rather than reporting a clean run it never made. On the production servers it refuses before
+ * it walks anything: it opens every screen of Settings and one level under each, the Privacy ones among them, and
+ * clicks their rows - a switch it presses is the account's setting changed, a privacy screen it leaves may write its
+ * rules back (`setPrivacy`). The page itself says which servers it is on: a test-mode page wears the "Test DC" badge
+ * from its first frame (`mountTestDcBadge` in src/index.ts), before the session is restored.
  *
  * Screens are reached by clicking, the way a person reaches them — with real
  * mouse events, not `element.click()`. The chat list opens a chat on a mouse
@@ -47,6 +50,20 @@ test.describe('keyboard focus is visible across the signed-in client', () => {
     // dedicated worker runs the same code
     const reset = async() => {
       await page.goto('/?noSharedWorker=1&a11y=1');
+      // * a preview still building its bundle for a remote page answers with a page that reloads itself: the app's
+      // * own document has its icons' definitions
+      await page.waitForSelector('#svg-defs', {state: 'attached', timeout: 180_000});
+      await page.waitForLoadState('load');
+      // * the test servers or nothing (see the top of the file), every page anew: the badge is put in as the page's
+      // * document loads, so it is there by the time it has loaded
+      if(!(await page.locator('.test-dc-badge').count())) {
+        throw new Error(
+          'focusPixelsApp refuses to run: ' + page.url() + ' is not on the test servers (no "Test DC" badge). ' +
+          'It opens every Settings screen and presses their rows, Privacy included, which would rewrite a real ' +
+          'account\'s settings. Point PLAYWRIGHT_BASE_URL at a preview of a test-DC account: AGENTS.md, under ' +
+          'test:focus:app, shows how to start one.'
+        );
+      }
       await page.waitForFunction(() => document.querySelectorAll('.chatlist-chat').length > 0,
         null, {timeout: 180_000});
       await page.waitForTimeout(2500);
@@ -92,22 +109,38 @@ test.describe('keyboard focus is visible across the signed-in client', () => {
     };
 
     // ---------- the chat list, its search and its menus ----------
-    // Tabbing through the list runs into the search field, and focusing that
-    // field opens the search over the list. That is the app's own behaviour, so
-    // the walk simply carries on into the search — and the list is restored by
-    // reloading before the next section rather than by guessing at a way out.
+    // Tabbing through the column walks past the search field: a Tab onto the
+    // field leaves the search closed (it opens on typing, ArrowDown or Enter), so
+    // the walk goes on through the folders and the chat list.
     await sweep('sidebar:chatlist', '#column-left');
 
     // Closing the search must hand the keyboard to something. It used to drop it
     // on the document, which leaves a keyboard user with no place in the page.
+    //
+    // The walk went on past the search and out of the column, into the chat beside
+    // it, so the keyboard is put back in the field first: that is where a person
+    // closing the search has it. Escape from anywhere else is not this check.
+    const searchActive = page.locator('#column-left .is-search-active');
+    await expect(searchActive, 'the walk through the column opened the search').toHaveCount(0);
+    // * opened the way a keyboard user opens it: Tab from the menu button onto the field, then ArrowDown - wherever the
+    // * walk ended, a focus given from nowhere would open the search as a click does
+    await tabOntoChatListSearch(page);
+    await expect(searchActive, 'a Tab onto the search field leaves the search closed').toHaveCount(0);
+    await page.keyboard.press('ArrowDown');
+    await expect(searchActive, 'ArrowDown in the search field opened the search').toHaveCount(1);
     await page.keyboard.press('Escape');
-    await page.waitForTimeout(1800);
-    const afterEscape = await page.evaluate(() => {
+    await expect(searchActive, 'Escape closed the search').toHaveCount(0);
+    const focusedElement = () => page.evaluate(() => {
       const el = document.activeElement;
-      return !el || el === document.body ? 'the document body' :
-        el.tagName.toLowerCase() + '.' + String(el.className).trim().split(/\s+/).slice(0, 2).join('.');
+      if(!el || el === document.body) return 'the document body';
+      if(el.closest('.input-search')) return 'the search field';
+      return el.tagName.toLowerCase() + '.' + String(el.className).trim().split(/\s+/).slice(0, 2).join('.');
     });
-    expect(afterEscape, 'closing the sidebar search left nothing focused').not.toBe('the document body');
+    // the field is blurred as the search closes, and the control that takes the
+    // back button's place gets the focus once it is there
+    await expect.poll(focusedElement, {message: 'closing the sidebar search left nothing focused', timeout: 5_000})
+    .not.toMatch(/^the (document body|search field)$/);
+    const afterEscape = await focusedElement();
     await note(`closing the search leaves focus on ${afterEscape}`);
 
     // The chat list is virtual and drops rows it has scrolled past, the archive

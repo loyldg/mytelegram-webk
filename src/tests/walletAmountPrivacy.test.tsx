@@ -17,7 +17,6 @@ const fake = vi.hoisted(() => ({
 }));
 
 vi.mock('@helpers/liteMode', () => ({default: {isAvailable: () => true}}));
-vi.mock('@environment/webpSupport', () => ({default: false}));
 vi.mock('@lib/rootScope', () => ({default: {
   managers: {appPeersManager: {getPeerUsername: async() => 'friend'}},
   addEventListener: () => {},
@@ -35,7 +34,8 @@ vi.mock('@components/popups/indexTsx', () => {
   const PopupElement = (props: any) => <div>{props.children}</div>;
   PopupElement.Footer = (props: any) => <div>{props.children}</div>;
   PopupElement.FooterButton = (props: any) => <button data-testid="send" onClick={() => props.callback()} />;
-  return {default: PopupElement};
+  // * a window that holds no presses: the send goes when pressed
+  return {default: PopupElement, usePopupContext: () => ({})};
 });
 vi.mock('@components/wallet/parts', () => ({
   copyWalletAddress: () => {},

@@ -3,7 +3,7 @@ import EventListenerBase from '@helpers/eventListenerBase';
 import noop from '@helpers/noop';
 import {nextRandomUint} from '@helpers/random';
 import {DataJSON, GroupCall, InputGroupCall} from '@layer';
-import {JoinGroupCallJsonPayload} from '@appManagers/appGroupCallsManager';
+import {GroupCallId, JoinGroupCallJsonPayload} from '@appManagers/appGroupCallsManager';
 import {AppManagers, TabManagers} from '@lib/managers';
 import apiManagerProxy from '@lib/apiManagerProxy';
 import rootScope from '@lib/rootScope';
@@ -70,6 +70,8 @@ export class RtmpCallInstance extends EventListenerBase<{
 
 export class RtmpCallsController extends EventListenerBase<{
   startedJoining: (peerId: PeerId) => void,
+  // * the join of a channel's stream that `startedJoining` told of did not get in
+  joinFailed: (peerId: PeerId) => void,
   currentCallChanged: (call: RtmpCallInstance) => void
 }> {
   private managers: TabManagers;
@@ -149,8 +151,9 @@ export class RtmpCallsController extends EventListenerBase<{
     };
   }
 
-  // * `account`: the one the stream is watched on - the caller's when it asked, whichever the tab shows later
-  public async joinCall(chatId: ChatId, account = captureCallAccount(this.managers)) {
+  // * `account`: the one the stream is watched on - the caller's when it asked, whichever the tab shows later;
+  // * `expectedCallId`: the stream the user agreed to watch (a link's) - never another the chat has started since
+  public async joinCall(chatId: ChatId, account = captureCallAccount(this.managers), expectedCallId?: GroupCallId) {
     if(this.currentCall) {
       throw new Error('Already in rtmp call');
     }
@@ -158,50 +161,64 @@ export class RtmpCallsController extends EventListenerBase<{
     const peerId = chatId.toPeerId(true);
     this.dispatchEvent('startedJoining', peerId);
 
-    const ssrc = this.randomSsrc();
-    const data = this.getJoinPayload(ssrc);
-
-    const {managers} = account;
-    const chat = await managers.appProfileManager.getChatFull(chatId);
-    if(chat._ !== 'channelFull') {
-      throw new Error('Not a chat');
-    }
-
-    const callId = (chat.call as InputGroupCall.inputGroupCall)?.id;
-    if(!callId) {
-      throw new Error('No call id');
-    }
-
-    const call = await managers.appGroupCallsManager.getGroupCallFull(callId);
-    if(call._ !== 'groupCall') {
-      throw new Error('Not a group call');
-    }
-
-    const update = await managers.appGroupCallsManager.joinGroupCall(callId, data, {type: 'main'});
-    let instance: RtmpCallInstance;
     try {
-      const updateData = JSON.parse(update.params.data);
-      if(updateData.rtmp !== true) {
-        throw new Error('Not an rtmp call');
+      const ssrc = this.randomSsrc();
+      const data = this.getJoinPayload(ssrc);
+
+      const {managers} = account;
+      const chat = await managers.appProfileManager.getChatFull(chatId);
+      if(chat._ !== 'channelFull') {
+        throw new Error('Not a chat');
       }
 
-      instance = new RtmpCallInstance({
-        call,
-        inputCall: groupCallToInput(call),
-        chatId,
-        peerId,
-        ssrc,
-        pip: false,
-        admin: Boolean(chat.pFlags?.can_delete_channel),
-        lastKnownTime: '0',
-        ...account
-      });
+      const callId = (chat.call as InputGroupCall.inputGroupCall)?.id;
+      if(!callId) {
+        throw new Error('No call id');
+      }
+
+      if(expectedCallId !== undefined && String(callId) !== String(expectedCallId)) {
+        throw new Error('Not the call asked for');
+      }
+
+      const [call, admin] = await Promise.all([
+        managers.appGroupCallsManager.getGroupCallFull(callId),
+        // * who manages the stream: the owner, or an admin with the right to manage calls (tdesktop canManageGroupCall)
+        managers.appChatsManager.hasRights(chatId, 'manage_call')
+      ]);
+      if(call._ !== 'groupCall') {
+        throw new Error('Not a group call');
+      }
+
+      const update = await managers.appGroupCallsManager.joinGroupCall(callId, data, {type: 'main'});
+      let instance: RtmpCallInstance;
+      try {
+        const updateData = JSON.parse(update.params.data);
+        if(updateData.rtmp !== true) {
+          throw new Error('Not an rtmp call');
+        }
+
+        instance = new RtmpCallInstance({
+          call,
+          inputCall: groupCallToInput(call),
+          chatId,
+          peerId,
+          ssrc,
+          pip: false,
+          admin,
+          lastKnownTime: '0',
+          ...account
+        });
+      } catch(err) {
+        await this.compensateAcceptedJoin(managers, update.acceptedCallInput, ssrc, 'initial RTMP join');
+        throw err;
+      }
+
+      this.currentCall = instance;
     } catch(err) {
-      await this.compensateAcceptedJoin(managers, update.acceptedCallInput, ssrc, 'initial RTMP join');
+      // * nothing is joined: what the join hid while it went on (the channel's plate, its profile's action) shows again
+      this.dispatchEvent('joinFailed', peerId);
       throw err;
     }
-
-    this.currentCall = instance;
   }
 
   public async leaveCall(discard = false, expectedCall?: RtmpCallInstance): Promise<boolean> {

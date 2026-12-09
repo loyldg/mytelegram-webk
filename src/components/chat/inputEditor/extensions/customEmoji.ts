@@ -3,7 +3,9 @@ import type {Node as ProseMirrorNode} from '@tiptap/pm/model';
 import type {AnimationItemGroup} from '@components/animationIntersector';
 import CustomEmojiElement from '@lib/customEmoji/element';
 import {CustomEmojiRendererElement} from '@lib/customEmoji/renderer';
+import {makeMediaSize} from '@helpers/mediaSize';
 import {createFullySelectedNodeDecorationPlugin} from '@components/chat/inputEditor/extensions/nodeViewHelpers';
+import {SINGLE_EMOJI_REG_EXP} from '@lib/richTextProcessor';
 
 const TRANSPARENT_PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAAtJREFUGFdjYAACAAAFAAGq1chRAAAAAElFTkSuQmCC';
 
@@ -27,8 +29,11 @@ function getCustomEmojiRenderer(input: HTMLElement) {
   let state = customEmojiRenderers.get(input);
   if(state) return state;
 
+  // * a field whose emoji are not the composer's size says theirs, so that they are drawn at it, not stretched to it
+  const size = +input.dataset.customEmojiSize;
   const renderer = CustomEmojiRendererElement.create({
     wrappingDraft: true,
+    customEmojiSize: size ? makeMediaSize(size, size) : undefined,
     isSelectable: true,
     textColor: input.dataset.textColor || 'primary-text-color',
     animationGroup: input.dataset.animationGroup as AnimationItemGroup
@@ -70,6 +75,14 @@ function removeCustomEmojiFromRenderer(state: ChatCustomEmojiRendererState, elem
   state.renderer.destroy?.();
 }
 
+/**
+ * The field draws a custom emoji as its picture alone, and sends the text it carries: one emoji, or nothing. Any other
+ * text is read as the text it is, in sight.
+ */
+function pastedCustomEmoji(documentId: string, emoji: string) {
+  return (!emoji || SINGLE_EMOJI_REG_EXP.test(emoji)) && {documentId, emoji};
+}
+
 export const ChatCustomEmoji = Node.create({
   name: 'customEmoji',
   group: 'inline',
@@ -79,25 +92,25 @@ export const ChatCustomEmoji = Node.create({
   draggable: false,
 
   addAttributes() {
+    // * read by the rules below only: an attribute without a `parseHTML` of its own is read off the element's
+    // * attribute of its name, over what the rule found
+    const parseHTML = (): null => null;
     return {
-      documentId: {default: '', rendered: false},
-      emoji: {default: '', rendered: false}
+      documentId: {default: '', rendered: false, parseHTML},
+      emoji: {default: '', rendered: false, parseHTML}
     };
   },
 
   parseHTML() {
     return [{
       tag: '[data-sticker-emoji][data-doc-id]',
-      getAttrs: (element) => ({
-        documentId: element.getAttribute('data-doc-id'),
-        emoji: element.getAttribute('data-sticker-emoji') || element.getAttribute('alt') || element.textContent || ''
-      })
+      getAttrs: (element) => pastedCustomEmoji(
+        element.getAttribute('data-doc-id'),
+        element.getAttribute('data-sticker-emoji') || element.getAttribute('alt') || element.textContent || ''
+      )
     }, {
       tag: 'tg-emoji[emoji-id]',
-      getAttrs: (element) => ({
-        documentId: element.getAttribute('emoji-id'),
-        emoji: element.textContent || ''
-      })
+      getAttrs: (element) => pastedCustomEmoji(element.getAttribute('emoji-id'), element.textContent || '')
     }];
   },
 
@@ -133,7 +146,10 @@ export const ChatCustomEmoji = Node.create({
         documentId !== null &&
         documentId !== ''
       );
-      if(!input.classList.contains('input-message-input') || !hasDocumentId) {
+      // * a message field draws its custom emoji, as does a field that asks to (`data-draws-custom-emoji`:
+      // * a channel's reactions); any other shows their emoji
+      const drawsCustomEmoji = input.classList.contains('input-message-input') || input.dataset.drawsCustomEmoji !== undefined;
+      if(!drawsCustomEmoji || !hasDocumentId) {
         const dom = document.createElement('span');
         dom.className = 'custom-emoji chat-input-custom-emoji';
         dom.contentEditable = 'false';

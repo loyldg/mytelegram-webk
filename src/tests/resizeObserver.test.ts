@@ -1,13 +1,10 @@
 import {observeResize, unobserveResize} from '@/components/resizeObserver';
 import {describe, expect, it, vi, afterEach} from 'vitest';
-import {resizeObserverCtorCallback, resizeObserverInstances, ResizeObserverMock} from './mocks/resizeObserver';
+import {emitResize, observed, resizeObserverCtorCallback, resizeObserverInstances, ResizeObserverMock, unobserved} from './mocks/resizeObserver';
 
 
 describe('resizeObserver', () => {
   const observerInstance = resizeObserverInstances[0];
-  const observerInstanceCallback = (entries: ResizeObserverEntry[]) => {
-    observerInstance.callback(entries, observerInstance);
-  };
 
   afterEach(() => {
     vi.clearAllMocks();
@@ -28,8 +25,8 @@ describe('resizeObserver', () => {
     expect(observerInstance.observe).toHaveBeenCalledWith(element);
 
     // Simulate a resize event
-    const mockEntry = {target: element} as unknown as ResizeObserverEntry;
-    observerInstanceCallback([mockEntry]);
+    const mockEntry = {target: element};
+    emitResize(element);
 
     expect(callback).toHaveBeenCalledWith(mockEntry);
   });
@@ -46,8 +43,8 @@ describe('resizeObserver', () => {
     expect(observerInstance.observe).toHaveBeenCalledTimes(1);
 
     // Simulate a resize event
-    const mockEntry = {target: element} as unknown as ResizeObserverEntry;
-    observerInstanceCallback([mockEntry]);
+    const mockEntry = {target: element};
+    emitResize(element);
 
     expect(callback1).toHaveBeenCalledWith(mockEntry);
     expect(callback2).toHaveBeenCalledWith(mockEntry);
@@ -67,8 +64,8 @@ describe('resizeObserver', () => {
     expect(observerInstance.unobserve).not.toHaveBeenCalled();
 
     // Simulate a resize event
-    const mockEntry = {target: element} as unknown as ResizeObserverEntry;
-    observerInstanceCallback([mockEntry]);
+    const mockEntry = {target: element};
+    emitResize(element);
 
     expect(callback1).not.toHaveBeenCalled();
     expect(callback2).toHaveBeenCalledWith(mockEntry);
@@ -128,9 +125,9 @@ describe('resizeObserver', () => {
     observeResize(element2, callback2);
 
     // Simulate multiple resize events
-    const mockEntry1 = {target: element1} as unknown as ResizeObserverEntry;
-    const mockEntry2 = {target: element2} as unknown as ResizeObserverEntry;
-    observerInstanceCallback([mockEntry1, mockEntry2]);
+    const mockEntry1 = {target: element1};
+    const mockEntry2 = {target: element2};
+    observerInstance.emit([mockEntry1, mockEntry2]);
 
     expect(callback1_1).toHaveBeenCalledWith(mockEntry1);
     expect(callback1_2).toHaveBeenCalledWith(mockEntry1);
@@ -148,8 +145,8 @@ describe('resizeObserver', () => {
     expect(observerInstance.observe).toHaveBeenCalledTimes(1);
 
     // Simulate a resize event
-    const mockEntry = {target: element} as unknown as ResizeObserverEntry;
-    observerInstanceCallback([mockEntry]);
+    const mockEntry = {target: element};
+    emitResize(element);
 
     // Callback should be called twice (once for each registration)
     expect(callback).toHaveBeenCalledTimes(2);
@@ -163,5 +160,57 @@ describe('resizeObserver', () => {
     // Removing the second subscription should unobserve
     unsubscribe2();
     expect(observerInstance.unobserve).toHaveBeenCalledWith(element);
+  });
+});
+
+describe('resizeObserver follows the app window', () => {
+  it('carries observed elements to the new window\'s observer', async() => {
+    const {setAppWindow} = await import('@helpers/appWindow');
+    const first = resizeObserverInstances[0];
+    const element = document.createElement('div');
+    const callback = vi.fn();
+    const stay = document.createElement('div');
+    const stayCallback = vi.fn();
+    const gone = document.createElement('div');
+
+    observeResize(element, callback);
+    observeResize(stay, stayCallback);
+    observeResize(gone, vi.fn());
+    unobserveResize(gone);
+
+    const before = resizeObserverInstances.length;
+    const pip = {ResizeObserver: ResizeObserverMock} as unknown as Window;
+    setAppWindow(pip);
+    try {
+      expect(resizeObserverInstances).toHaveLength(before + 1);
+      const next = resizeObserverInstances[before];
+      expect(first.disconnect).toHaveBeenCalledTimes(1);
+      expect(observed(next)).toContain(element);
+      expect(observed(next)).toContain(stay);
+      expect(observed(next)).not.toContain(gone);
+
+      // * to the new window's observer: the old one let everything go
+      expect(emitResize(element)).toBe(next);
+      expect(callback).toHaveBeenCalledWith({target: element});
+
+      unobserveResize(element, callback);
+      expect(unobserved(next)).toContain(element);
+      expect(unobserved(first)).not.toContain(element);
+
+      // new elements go to the new observer
+      const late = document.createElement('div');
+      observeResize(late, vi.fn());
+      expect(observed(next)).toContain(late);
+
+      // and back
+      setAppWindow(window);
+      const back = resizeObserverInstances[before + 1];
+      expect(next.disconnect).toHaveBeenCalledTimes(1);
+      expect(observed(back)).toContain(stay);
+      expect(observed(back)).toContain(late);
+      expect(observed(back)).not.toContain(element);
+    } finally {
+      setAppWindow(window);
+    }
   });
 });

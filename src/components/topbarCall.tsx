@@ -17,8 +17,8 @@ import CallInstance from '@lib/calls/callInstance';
 import apiManagerProxy from '@lib/apiManagerProxy';
 import {TabManagers} from '@lib/managers';
 import SetTransition from '@components/singleTransition';
-import PopupElement from '@components/popups/indexTsx';
-import showGroupCallPopup, {GROUP_CALL_POPUP_KIND} from '@components/groupCall';
+import showGroupCallPopup from '@components/groupCall';
+import {isGroupCallPopupShown} from '@components/groupCall/popupKind';
 import showCallPopup from '@components/call';
 import PeerTitle from '@components/peerTitle';
 import GroupCallTitleElement from '@components/groupCall/title';
@@ -79,6 +79,17 @@ export type TopbarCallController = {
   destroy: () => void
 };
 
+/** Bring a call the user is in into view: what a click on its plate does, and a link to that very call. */
+export function showOngoingCall(instance: AnyInstance) {
+  if(instance instanceof RtmpCallInstance) {
+    AppMediaViewerRtmp.closeActivePip();
+  } else if(instance instanceof GroupCallInstance) {
+    showGroupCallPopup();
+  } else if(instance instanceof CallInstance) {
+    showCallPopup(instance);
+  }
+}
+
 export default function createTopbarCall(managers: TabManagers): TopbarCallController {
   const listenerSetter = new ListenerSetter();
   let instanceListenerSetter: ListenerSetter | undefined;
@@ -89,8 +100,6 @@ export default function createTopbarCall(managers: TabManagers): TopbarCallContr
   const [statusAnnouncementsEnabled, setStatusAnnouncementsEnabled] = createSignal(true);
   const [migratingInstance, setMigratingInstance] = createSignal<CallInstance | undefined>();
 
-  // Tracked solely for `toggleUninteruptableActivity` calls.
-  let currentActivityName: string | undefined;
   let reopenGroupCallPopupAfterRecovery = false;
 
   const [avatarPeers, setAvatarPeers] = createSignal<PeerId[]>([]);
@@ -126,10 +135,12 @@ export default function createTopbarCall(managers: TabManagers): TopbarCallContr
     }
   };
 
+  // * the auto-lock waits while the plate shows a call, under one name whichever call it is: the plate goes from
+  // * one call to the next without closing (a 1-on-1 moving into a conference), and a name of each kind of call
+  // * left the first one's on for good
   const toggleActivity = (active: boolean) => {
-    if(!currentActivityName) return;
     apiManagerProxy.invoke('toggleUninteruptableActivity', {
-      activity: currentActivityName,
+      activity: 'InCall',
       active
     });
   };
@@ -197,7 +208,7 @@ export default function createTopbarCall(managers: TabManagers): TopbarCallContr
   const onState = () => {
     const inst = instance();
     if(inst instanceof GroupCallInstance && inst.state === GROUP_CALL_STATE.CLOSED) {
-      reopenGroupCallPopupAfterRecovery = !!PopupElement.getPopups(GROUP_CALL_POPUP_KIND).length;
+      reopenGroupCallPopupAfterRecovery = isGroupCallPopupShown();
     }
     updateInstance(inst);
   };
@@ -279,7 +290,6 @@ export default function createTopbarCall(managers: TabManagers): TopbarCallContr
       return;
     }
 
-    currentActivityName = (inst as Object)?.constructor?.name;
     toggleActivity(true);
 
     setStateClass(state);
@@ -421,14 +431,7 @@ export default function createTopbarCall(managers: TabManagers): TopbarCallContr
 
   const onPlateClick = () => {
     const inst = instance();
-    if(!inst) return;
-    if(inst instanceof RtmpCallInstance) {
-      AppMediaViewerRtmp.closeActivePip();
-    } else if(inst instanceof GroupCallInstance) {
-      showGroupCallPopup();
-    } else if(inst instanceof CallInstance) {
-      showCallPopup(inst);
-    }
+    if(inst) showOngoingCall(inst);
   };
 
   // ───────────────────────── Plate ─────────────────────────

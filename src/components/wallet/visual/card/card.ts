@@ -43,6 +43,7 @@ import ListenerSetter from '@helpers/listenerSetter';
 import {bindActiveWindowListener, getAppWindow} from '@helpers/appWindow';
 import liteMode from '@helpers/liteMode';
 import bigInt, {BigInteger} from 'big-integer';
+import {GemPull} from '@components/wallet/visual/gem/pull';
 
 const MAX_PITCH = 0.20;
 const MAX_YAW = 0.30;
@@ -53,9 +54,6 @@ const HIGHLIGHT_IDLE_GAIN = 1.75;
 const MAX_LIFT_SHADOW = 0.16;
 /** The gem on the card turns by itself, slowly (iOS WalletCardComponent) */
 export const GEM_BASE_SPIN = 2 * Math.PI / 26;
-/** A press on the gem shorter and shorter than this is a tap: it spins the gem (iOS: 0.25 s, 10 pt) */
-const TAP_TIME = 0.25;
-const TAP_TRAVEL = 10;
 /** The scroll shadow under the folding card: iOS 0.12 sin²(πf) */
 const SCROLL_SHADOW = 0.12;
 
@@ -165,6 +163,8 @@ export class WalletCard {
   private destroyed = false;
   /** right to left: the gem and the QR chip stand at the mirrored places */
   private mirrored = false;
+  /** flat against the pointer and the gyroscope: `holdTilt` */
+  private tiltHeld = false;
   /** with reduced animations, what the last still frame showed: the next one is drawn only when it changes */
   private stillFrame: string;
 
@@ -278,6 +278,14 @@ export class WalletCard {
   }
 
   /** Right to left: the gem and the QR chip move to the places the mirrored text leaves them */
+  /**
+   * Holds the card flat against the pointer, the gyroscope and a drag, as it flies over the page (the profile's card):
+   * let go, it eases back into them as into any change of the tilt
+   */
+  public holdTilt(held: boolean) {
+    this.tiltHeld = held;
+  }
+
   public setMirrored(mirrored: boolean) {
     if(this.mirrored === mirrored) return;
     this.mirrored = mirrored;
@@ -420,13 +428,13 @@ export class WalletCard {
   private bindGestures() {
     const el = this.root;
     const listen = this.listenerSetter.add(el);
-    let mode: 'gem' | 'card' = null, start: Vec2 = null, last: Vec2 = null, samples: Vec2[] = [], startTime = 0;
+    let mode: 'gem' | 'card' = null, start: Vec2 = null, pull: GemPull = null;
     listen('pointermove', (e) => {
       if(mode) return;
       el.style.cursor = liteMode.isAvailable('motion') && this.gemHit(this.designPoint(e)) ? 'grab' : '';
     });
     listen('pointerdown', (e) => {
-      if(mode || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      if(mode || this.tiltHeld || (e.pointerType === 'mouse' && e.button !== 0)) return;
       // * with reduced animations the card holds still under the finger, and the gem does not turn: a press is a
       // * press on the card
       if(!liteMode.isAvailable('motion')) {
@@ -439,9 +447,7 @@ export class WalletCard {
       } catch{}
       const now = clock.now();
       start = [e.clientX, e.clientY];
-      last = [e.clientX, e.clientY];
-      samples = [[now, e.clientX]];
-      startTime = now;
+      pull = new GemPull(e, now);
       this.pressedGem = this.gemHit(this.designPoint(e));
       if(this.pressedGem) {
         mode = 'gem';
@@ -458,28 +464,22 @@ export class WalletCard {
       if(!mode) return;
       const now = clock.now();
       if(mode === 'gem') {
-        this.gem.drag(e.clientX - last[0], e.clientY - last[1], now);
-        samples.push([now, e.clientX]);
-        while(samples.length > 2 && now - samples[0][0] > 0.08) samples.shift();
+        const [dx, dy] = pull.move(e, now);
+        this.gem.drag(dx, dy, now);
       } else {
         const travel = 240 * Math.max(this.width / 361, 0.01);
         this.pan[1] = clamp((e.clientX - start[0]) / travel * MAX_YAW, MAX_YAW);
         this.pan[0] = clamp(-(e.clientY - start[1]) / travel * MAX_PITCH, MAX_PITCH);
       }
-      last = [e.clientX, e.clientY];
     });
     const end = (e: PointerEvent) => {
       if(!mode) return;
       const now = clock.now();
       if(mode === 'gem') {
-        const first = samples[0];
-        const velocity = first && now - first[0] > 0.005 ? (e.clientX - first[1]) / (now - first[0]) : 0;
         // * a tap spins the gem towards the tapped side (iOS: not under reduced motion)
-        const isTap = e.type !== 'pointercancel' && now - startTime < TAP_TIME &&
-          Math.hypot(e.clientX - start[0], e.clientY - start[1]) < TAP_TRAVEL;
         const gemX = this.gemCenter()[0] + this.nudge();
-        const tapDirection = isTap && liteMode.isAvailable('motion') ? (this.designPoint(e)[0] < gemX ? -1 : 1) : undefined;
-        this.gem.endDrag(velocity, now, e.type === 'pointercancel', tapDirection);
+        const tapDirection = pull.isTap(e, now) && liteMode.isAvailable('motion') ? (this.designPoint(e)[0] < gemX ? -1 : 1) : undefined;
+        this.gem.endDrag(pull.velocity(e, now), now, e.type === 'pointercancel', tapDirection);
         el.style.cursor = 'grab';
       } else {
         this.isPanning = false;
@@ -607,11 +607,14 @@ export class WalletCard {
     const panTarget = Math.min(1, Math.hypot(this.pan[0] / MAX_PITCH, this.pan[1] / MAX_YAW));
     this.panTilt += (panTarget - this.panTilt) * (1 - Math.exp(-dt * 8));
 
-    const [hp, hr] = this.hover, pp = this.pan[0] + hp, pr = this.pan[1] + hr;
-    const [gp, gr] = this.gyro, [ix, iy] = this.idle;
-    const cardTarget = [clamp(pp, MAX_PITCH), clamp(pr + this.gemRoll, MAX_YAW)];
-    const depthTarget = [clamp(gp + pp, MAX_PITCH + 0.03), clamp(gr + pr + this.gemRoll, MAX_YAW + 0.03)];
-    const highlightTarget = [clamp(gp + pp + ix, MAX_PITCH + 0.03), clamp(gr + pr + this.gemRoll + iy, MAX_YAW + 0.03)];
+    // * held, nothing of the hand turns it: neither the pointer, nor the gyroscope, nor a drag, nor the gem's spin
+    const held = this.tiltHeld, gemRoll = held ? 0 : this.gemRoll;
+    const [hp, hr] = held ? [0, 0] : this.hover, [pp0, pr0] = held ? [0, 0] : this.pan;
+    const pp = pp0 + hp, pr = pr0 + hr;
+    const [gp, gr] = held ? [0, 0] : this.gyro, [ix, iy] = this.idle;
+    const cardTarget = [clamp(pp, MAX_PITCH), clamp(pr + gemRoll, MAX_YAW)];
+    const depthTarget = [clamp(gp + pp, MAX_PITCH + 0.03), clamp(gr + pr + gemRoll, MAX_YAW + 0.03)];
+    const highlightTarget = [clamp(gp + pp + ix, MAX_PITCH + 0.03), clamp(gr + pr + gemRoll + iy, MAX_YAW + 0.03)];
     const k = 1 - Math.exp(-dt * 8);
     for(let i = 0; i < 2; i++) {
       this.card[i] += (cardTarget[i] - this.card[i]) * k;

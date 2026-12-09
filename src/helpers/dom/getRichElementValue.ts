@@ -6,7 +6,7 @@
  */
 
 import {MessageEntity} from '@layer';
-import {normalizeUrlProtocol} from '@lib/richTextProcessor/matchUrlProtocol';
+import {isWebPageUrl, normalizeUrlProtocol} from '@lib/richTextProcessor/matchUrlProtocol';
 import {BOM_REG_EXP} from '@helpers/string/bom';
 import {ENTITY_ELEMENT_MAP} from '@lib/richTextProcessor/wrapRichText';
 
@@ -248,8 +248,7 @@ function checkElementForEntity(
         try {
           const url1 = new URL((closest as HTMLAnchorElement).href);
           const url1String = url1.toString();
-          const isRealUrl = url1.protocol === 'http:' || url1.protocol === 'https:';
-          if(!isRealUrl) {
+          if(!isWebPageUrl(url1)) {
             throw 1;
           }
 
@@ -311,7 +310,7 @@ function checkElementForEntity(
       if(originalText) { // * fix the text
         entity.length = originalText.length + value.length - fakeText.length; // * can have \x02 (quoting), calculating the difference
         offset.offset += originalText.length - fakeText.length;
-        line[line.length - 1] = line[line.length - 1].replace(fakeText, originalText);
+        line[line.length - 1] = line[line.length - 1].replace(fakeText, () => originalText); // * a function: the text is the message's own, `$&` and all
       }
       entities.push(entity);
     } /*  else if(tag.entityName === 'messageEntityCustomEmoji') {

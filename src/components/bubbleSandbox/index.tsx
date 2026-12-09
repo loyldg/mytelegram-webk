@@ -14,6 +14,7 @@
  * For a script, `window.bubbleSandbox` drives the same controller while the panel is open.
  */
 
+import cutWithEllipsis from '@helpers/string/cutWithEllipsis';
 import {createMemo, createRoot, createSignal, For, Show} from 'solid-js';
 import {render} from 'solid-js/web';
 import {unwrap} from 'solid-js/store';
@@ -22,7 +23,7 @@ import rootScope from '@lib/rootScope';
 import apiManagerProxy from '@lib/apiManagerProxy';
 import {getCurrentAccount} from '@lib/accounts/getCurrentAccount';
 import {joinDeepPath} from '@helpers/object/setDeepProperty';
-import isLegacyMessageId from '@appManagers/utils/messageId/isLegacyMessageId';
+import isGlobalHistoryMessageId from '@appManagers/utils/messageId/isGlobalHistoryMessageId';
 import I18n from '@lib/langPack';
 import Modes from '@config/modes';
 import liteMode, {AnimationLevel} from '@helpers/liteMode';
@@ -128,7 +129,7 @@ function getTargetMessage(target: Target) {
  */
 function mirrorMessage(target: Pick<Target, 'storageKey' | 'mid'>, message: Message.message) {
   // where it is read from (`getMessageFromStorage`): a chat's history keeps the ids of the global one there
-  const storageKey = target.storageKey.endsWith('history') && isLegacyMessageId(target.mid) ?
+  const storageKey = target.storageKey.endsWith('history') && isGlobalHistoryMessageId(target.mid) ?
     apiManagerProxy.getGlobalHistoryMessagesStorage() :
     target.storageKey;
   (apiManagerProxy as unknown as {onMirrorTask: (payload: object) => void}).onMirrorTask({
@@ -466,7 +467,7 @@ function showBubbleSandbox() {
       const [target] = targets;
       const message = target.original ?? getTargetMessage(target);
       const text = message?.message.replace(/\s+/g, ' ') || 'no text';
-      return `#${target.mid}: ${text.length > 32 ? text.slice(0, 32) + '…' : text}`;
+      return `#${target.mid}: ${cutWithEllipsis(text, 32)}`;
     });
 
     // picking: the next click on a bubble picks it (with Shift: adds it, or drops it), and does nothing else

@@ -7,10 +7,12 @@
 // `import type ChatInput` is intentionally TYPE-ONLY to avoid a runtime import
 // cycle (ChatInput constructs this class at runtime).
 
+import getKnownDuration from '@helpers/getKnownDuration';
 import type ChatInput from '../input';
 import {getAppWindow, getOverlayRoot} from '@helpers/appWindow';
 import {POSTING_NOT_ALLOWED_MAP} from '@components/chat/postingNotAllowedMap';
 import {ChatType} from '../chatType';
+import {getMiddleware} from '@helpers/middleware';
 import opusDecodeController from '@lib/opusDecodeController';
 import VoiceWaveformAnalyser from '@helpers/voiceWaveformAnalyser';
 import LiveWaveformAnalyser from '@helpers/voiceRecorder/liveWaveformAnalyser';
@@ -74,6 +76,8 @@ export default class ChatRecording {
   private playbackAudio: HTMLAudioElement;
   private playbackObjectUrl: string;
   private playbackRafId: number;
+  // Cleaned whenever the preview is torn down, so a snapshot still decoding then knows it is stale.
+  private playbackMiddleware = getMiddleware();
   private voiceMenuClickGuard: (e: MouseEvent) => void;
   // Recorded blob URL used for paused-preview playback inside the round video
   // panel. Revoked on stop() / send / cancel to release the captured frames.
@@ -85,6 +89,9 @@ export default class ChatRecording {
   private videoAudioContext: AudioContext;
   private videoWaveformStream: MediaStream;
   private videoPlaybackRafId: number;
+  // The camera of a finished round video is let go after its preview has faded; a recording
+  // started before that must not have its own camera let go by this timer.
+  private videoReleaseTimeout: ReturnType<typeof setTimeout>;
   // Set when a video recording hits VIDEO_RECORD_MAX_MS: recording stops at the
   // cap and switches to the paused-preview state (iOS-style) — the user can
   // preview + send/discard but cannot record further (resume is blocked).
@@ -202,10 +209,7 @@ export default class ChatRecording {
     };
 
     this.recorder.ondataavailable = async(typedArray: Uint8Array) => {
-      if(this.releaseMediaPlayback) {
-        this.releaseMediaPlayback();
-        this.releaseMediaPlayback = undefined;
-      }
+      this.handMediaPlaybackBack();
 
       if(this.recordingOverlayListener) {
         this.input.listenerSetter.remove(this.recordingOverlayListener);
@@ -232,6 +236,13 @@ export default class ChatRecording {
       this.pinnedEphemeralSendingParams = undefined;
       // * as long as it was recorded, not as long as the questions below kept it waiting
       const duration = this.getRecordingElapsedMs() / 1000 | 0;
+      // * the chat it was recorded in, for as long as the composer shows it (its peer changes at once, the chat goes
+      // * with its account): the decoding below may outlast it. And what a message costs there, as it was recorded
+      const middleware = this.input.chat.middlewareHelper.get();
+      const isPaid = !!this.input.chat.starsAmount;
+      // * what the composer holds as it ends: a draft or a reply begun there while it decodes is the next message's
+      const composerState = () => [this.input.isInputEmpty(), this.input.helperType, this.input.replyToMsgId].join();
+      const recordedWith = composerState();
 
       // * what is not sent lets the decoder go too, as the send does once it is decoded
       if(!(await this.input.isSendingConfirmed())) {
@@ -239,34 +250,51 @@ export default class ChatRecording {
         return;
       }
 
-      if(!isEphemeral) {
+      const dataBlob = new Blob([typedArray as BlobPart], {type: 'audio/ogg'});
+      // тут objectURL ставится уже с audio/wav
+      // * the WAV is only for the sender's own bubble to play before the upload is done: on a failure the message goes
+      // * without it, played as recorded where the browser plays Ogg. Decoded before the payment, whose Undo starts as
+      // * it is prepared: the message has to be queued before that ends, and a decoder gives up only after 10 s
+      const objectURLBlob = await opusDecodeController.decode(typedArray, false).then((result) => result.blob, (err) => {
+        console.error('voice message decode error', err);
+        return opusDecodeController.isPlaySupported() ? dataBlob : undefined;
+      });
+      opusDecodeController.setKeepAlive(false);
+
+      // * the composer left it meanwhile (another chat opened, the account switched): it still goes where it was
+      // * recorded, as it went before it waited for its preview - unless it is to be paid for there: the payment, and
+      // * its Undo, go through the composer of that chat, which now shows another one (or another account's)
+      const isShown = !!middleware();
+      if(!isShown && isPaid && !isEphemeral) {
+        return;
+      }
+
+      if(!isEphemeral && isShown) {
         const preparedPaymentResult = await this.input.paidMessageInterceptor.prepareStarsForPayment(1);
         if(preparedPaymentResult === PAYMENT_REJECTED) {
-          opusDecodeController.setKeepAlive(false);
           return;
         }
 
         sendingParams.confirmedPaymentResult = preparedPaymentResult;
       }
 
-      const dataBlob = new Blob([typedArray as BlobPart], {type: 'audio/ogg'});
-      opusDecodeController.decode(typedArray, false).then((result) => {
-        opusDecodeController.setKeepAlive(false);
-
-        // тут objectURL ставится уже с audio/wav
-        this.input.managers.appMessagesManager.sendFile({
-          ...sendingParams,
-          file: dataBlob,
-          isVoiceMessage: true,
-          isMedia: true,
-          duration,
-          waveform,
-          objectURLBlob: result.blob,
-          clearDraft: true
-        });
-
-        this.input.onMessageSent(false, true, isEphemeral);
+      // * the draft and the reply it went with are cleared, not one begun while it decoded
+      const isUntouched = composerState() === recordedWith;
+      this.input.managers.appMessagesManager.sendFile({
+        ...sendingParams,
+        file: dataBlob,
+        isVoiceMessage: true,
+        isMedia: true,
+        duration,
+        waveform,
+        objectURLBlob,
+        clearDraft: !isShown || isUntouched
       });
+
+      // * the field, the reply and the read mark are the chat's it was sent in, not another one's shown since
+      if(isShown) {
+        this.input.onMessageSent(false, isUntouched, isEphemeral);
+      }
     };
 
     if(this.videoRecorder) {
@@ -288,15 +316,15 @@ export default class ChatRecording {
         this.voiceRecordingPanel?.setMode('recording');
         this.voiceRecordingPanel?.clearPeaks();
         this.videoRecordingPanel?.reset();
-        setTimeout(() => this.videoRecorder?.releaseStream(), 300);
+        this.videoReleaseTimeout = setTimeout(() => {
+          this.videoReleaseTimeout = undefined;
+          this.videoRecorder?.releaseStream();
+        }, 300);
         this.setVoiceRecordingMenuGuard(false);
       };
 
       this.videoRecorder.ondataavailable = async(blob: Blob) => {
-        if(this.releaseMediaPlayback) {
-          this.releaseMediaPlayback();
-          this.releaseMediaPlayback = undefined;
-        }
+        this.handMediaPlaybackBack();
 
         if(this.recordingOverlayListener) {
           this.input.listenerSetter.remove(this.recordingOverlayListener);
@@ -372,6 +400,12 @@ export default class ChatRecording {
       opusDecodeController.setKeepAlive(false);
     }
   };
+
+  // * the media player, held while recording, is handed back once
+  private handMediaPlaybackBack() {
+    this.releaseMediaPlayback?.();
+    this.releaseMediaPlayback = undefined;
+  }
 
   private getRecordingElapsedMs() {
     if(this.recordPaused) return this.recordAccumulatedMs;
@@ -506,8 +540,7 @@ export default class ChatRecording {
   // already track for progress + seeking math.
   private getVideoPreviewDurationSec() {
     const video = this.videoRecordingPanel?.previewVideo;
-    if(video && video.duration && isFinite(video.duration)) return video.duration;
-    return this.recordAccumulatedMs / 1000;
+    return getKnownDuration(video?.duration) || this.recordAccumulatedMs / 1000;
   }
 
   private startVideoPlaybackFromSnapshot() {
@@ -712,23 +745,25 @@ export default class ChatRecording {
 
     // Tear down any prior playback before decoding the fresh snapshot.
     this.stopPlayback();
+    const middleware = this.playbackMiddleware.get();
 
+    let url: string;
     try {
       const {blob} = await opusDecodeController.decode(snapshot, false);
-      const url = URL.createObjectURL(blob);
-      this.playbackObjectUrl = url;
+      url = URL.createObjectURL(blob);
     } catch(err) {
       console.error('[ChatInput] voice playback decode error:', err);
       return;
     }
-    if(!this.recordPaused) {
-      // Recording was resumed while we were decoding — drop the result.
-      this.playbackObjectUrl && URL.revokeObjectURL(this.playbackObjectUrl);
-      this.playbackObjectUrl = undefined;
+    if(!this.recordPaused || !middleware()) {
+      // Recording was resumed, sent or cancelled — or a newer preview was asked for — while we
+      // were decoding: drop the result.
+      URL.revokeObjectURL(url);
       return;
     }
 
-    const audio = this.playbackAudio = new Audio(this.playbackObjectUrl);
+    this.playbackObjectUrl = url;
+    const audio = this.playbackAudio = new Audio(url);
     audio.preload = 'auto';
 
     const onTick = () => {
@@ -779,6 +814,8 @@ export default class ChatRecording {
     }
 
     audio.play().catch((err) => {
+      // a preview torn down for a newer one rejects its play() too: that one is not to be stopped
+      if(this.playbackAudio !== audio) return;
       console.error('[ChatInput] voice playback play() error:', err);
       this.stopPlayback();
     });
@@ -807,6 +844,7 @@ export default class ChatRecording {
   }
 
   private stopPlayback() {
+    this.playbackMiddleware.clean();
     if(this.playbackRafId) {
       cancelAnimationFrame(this.playbackRafId);
       this.playbackRafId = undefined;
@@ -1130,9 +1168,8 @@ export default class ChatRecording {
     if(!this.videoRecorder) return;
     const isAnyChat = this.input.chat.peerId.isAnyChat();
     const isEphemeral = this.input.isEphemeralComposerMode();
-    // Round video notes go through the same restriction set as voice (the
-    // server-side flag is shared; clients gate on `send_voices`).
-    const flag: ChatRights = 'send_voices';
+    // Video messages have a right of their own, apart from the voice messages' one.
+    const flag: ChatRights = 'send_roundvideos';
     if(!isEphemeral && isAnyChat && !(await this.input.chat.canSend(flag))) {
       toastNew({langPackKey: POSTING_NOT_ALLOWED_MAP[flag]});
       return;
@@ -1155,6 +1192,13 @@ export default class ChatRecording {
 
     if(this.destroyed) {
       return;
+    }
+
+    // start() lets go of the previous camera itself - when it starts at all: a recorder still taken for recording
+    // (its encoder failed with the camera on) returns at once, and the release stays due
+    if(this.videoRecorder.state === 'inactive') {
+      clearTimeout(this.videoReleaseTimeout);
+      this.videoReleaseTimeout = undefined;
     }
 
     try {
@@ -1355,6 +1399,10 @@ export default class ChatRecording {
     if(this.active) {
       this.onCancelRecordClick();
     }
+
+    // * the recording's result hands the media player back, but a round video's never comes now: its recorder's stop
+    // * event is unhooked by the release of its camera below
+    this.handMediaPlaybackBack();
 
     // The round-preview element lives on <body>, outside the input subtree, so
     // tear it down explicitly. Also release the camera in case a recording (or

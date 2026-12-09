@@ -1,6 +1,6 @@
 import {expect, type Page} from '@playwright/test';
 import {test} from './workerContext';
-import {openStory, preparePopupSandbox} from './popupSandbox.helpers';
+import {nextFrames, openStory, preparePopupSandbox} from './popupSandbox.helpers';
 
 // While the call hears someone, waves rise behind their avatar in the list and the photo shrinks a
 // little (avatarBlobs.ts); once they fall silent, both go. The sandbox has no RTP receivers, so the
@@ -52,7 +52,7 @@ for(const dir of ['ltr', 'rtl'] as const) test(`reopening a wide video chat plac
   await page.evaluate(() => {
     (window as any).encryptionPillSlides = [];
     document.addEventListener('transitionrun', (event: TransitionEvent) => {
-      if((event.target as HTMLElement).classList.contains('conference-encryption-track') && event.propertyName === 'translate') {
+      if((event.target as HTMLElement).classList.contains('encryption-badge-track') && event.propertyName === 'translate') {
         (window as any).encryptionPillSlides.push(event.propertyName);
       }
     });
@@ -61,9 +61,75 @@ for(const dir of ['ltr', 'rtl'] as const) test(`reopening a wide video chat plac
   await expect(panel).toHaveClass(/is-big-layout/);
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   expect(await page.evaluate(() => (window as any).encryptionPillSlides)).toEqual([]);
-  const pill = await page.locator('.conference-encryption-card').boundingBox();
+  const pill = await page.locator('.encryption-badge-card').boundingBox();
   const column = await panel.locator('> .popup-body').boundingBox();
   expect(Math.abs(pill.x + pill.width / 2 - column.x - column.width / 2)).toBeLessThan(2);
+});
+
+// A conference that lost its connection stays on the screen as connecting while it rejoins: the
+// microphone and the camera choose what comes back, without capturing anything, whether or not the
+// server had listed us before; the screen does not come back; Leave ends it.
+for(const story of ['call/conferenceRejoining', 'call/conferenceRejoiningUnlisted']) test(`a conference reconnecting takes the microphone and the camera for when it is back (${story})`, async({page}) => {
+  await preparePopupSandbox(page, false);
+  await page.evaluate(() => {
+    (window as any).captures = 0;
+    const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = (...args) => {
+      ++(window as any).captures;
+      return getUserMedia(...args);
+    };
+  });
+  expect(await openStory(page, story)).toBeNull();
+  const panel = page.locator('.group-call');
+  await expect(panel.locator('.group-call-description').first()).toHaveText('Connecting...');
+  const microphone = panel.locator('button.group-call-microphone-button');
+  const camera = panel.getByRole('button', {name: 'Camera', exact: true});
+  const screen = panel.getByRole('button', {name: 'Screen', exact: true});
+
+  await expect(panel.getByText('Unmute', {exact: true})).toBeVisible();
+  await microphone.click();
+  await expect(panel.getByText('Mute', {exact: true})).toBeVisible();
+  await expect(camera).toBeEnabled();
+  await camera.click();
+  await expect(camera).toHaveAttribute('aria-pressed', 'true');
+  if(await screen.count()) await expect(screen).toBeDisabled();
+  expect(await page.evaluate(() => (window as any).captures)).toBe(0);
+
+  await panel.getByRole('button', {name: 'Leave', exact: true}).click();
+  await expect(panel).toHaveCount(0);
+});
+
+// A camera press that is still waiting when the connection goes would wait for as long as the network is
+// gone: it does not keep the camera locked while the conference reconnects.
+test('a camera press under way when the conference starts reconnecting leaves the camera free', async({page}) => {
+  await preparePopupSandbox(page, false);
+  expect(await openStory(page, 'call/conference')).toBeNull();
+  const panel = page.locator('.group-call');
+  const camera = panel.getByRole('button', {name: 'Camera', exact: true});
+  await page.evaluate(async() => {
+    const {default: groupCallsController} = await window.e2eImport('/src/lib/calls/groupCallsController.ts');
+    const instance = groupCallsController.groupCall;
+    const toggle = instance.toggleVideoSharing.bind(instance);
+    // the first press waits on the transport, the later ones go through
+    instance.toggleVideoSharing = () => {
+      instance.toggleVideoSharing = toggle;
+      return new Promise(() => {});
+    };
+  });
+  await camera.click();
+  await expect(camera).toBeDisabled();
+
+  await page.evaluate(async() => {
+    const {default: groupCallsController} = await window.e2eImport('/src/lib/calls/groupCallsController.ts');
+    const instance = groupCallsController.groupCall;
+    instance.holdForConferenceRejoin({onEnd: () => {}, onMediaChange: () => {}});
+    instance.connections.main.connection.iceConnectionState = 'closed';
+    instance.dispatchEvent('state', instance.state);
+  });
+  await expect(panel.locator('.group-call-description').first()).toHaveText('Connecting...');
+  await expect(camera).toBeEnabled();
+  await camera.click();
+  await expect(camera).toHaveAttribute('aria-pressed', 'true');
 });
 
 function readRows(page: Page): Promise<Row[]> {
@@ -180,13 +246,12 @@ test('the rows under someone who leaves slide up, and the first fill just appear
     }
   });
   const glidesBut = (left: string) => page.evaluate((left) => window.groupCallTestGlides.filter((peerId) => peerId !== left), left);
-  const nextFrames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
   // the video tiles over the list fill the panel: rows out of sight just go to their places
   const offscreen = await leave();
   expect(offscreen.below).toEqual([]);
   await expect.poll(() => page.locator('.group-call-participant').count()).toBe(count - 1);
-  await nextFrames();
+  await nextFrames(page);
   expect(await glidesBut(offscreen.left)).toEqual([]);
 
   // the next one to leave in the middle of the view, clear of the end of the list: a list scrolled
@@ -200,7 +265,7 @@ test('the rows under someone who leaves slide up, and the first fill just appear
   // row comes back. Once the list holds still, someone leaves again.
   let rowsBefore = -1;
   await expect.poll(async() => {
-    await nextFrames();
+    await nextFrames(page);
     const rows = await page.locator('.group-call-participant').count();
     const still = rows === rowsBefore;
     rowsBefore = rows;
@@ -212,14 +277,52 @@ test('the rows under someone who leaves slide up, and the first fill just appear
   await expect.poll(() => glidesBut(inView.left)).toEqual(inView.below);
 });
 
+// A participant's menu shows what can be done to them by their mute flags, a raised hand and their video. The call
+// hears of every participant again and again - a roster poll saves each row anew, a speaker's activity - and the
+// menu went with each of those, under the cursor within seconds.
+test('a participant\'s menu stays open through updates that change nothing it shows, and goes on one that does', async({page}) => {
+  await preparePopupSandbox(page, false);
+  expect(await openStory(page, 'call/groupCallCrowd')).toBeNull();
+  await page.waitForSelector('.group-call-participant .dialog-avatar');
+
+  const peerId = await page.evaluate(async() => {
+    const instance = window.groupCallController.groupCall;
+    for(const row of document.querySelectorAll<HTMLElement>('.group-call-participant')) {
+      const participant = await instance.getParticipantByPeerId(+row.dataset.peerId);
+      if(!participant.pFlags.self) return row.dataset.peerId;
+    }
+  });
+  await page.locator(`.group-call-participant[data-peer-id="${peerId}"]`).click({button: 'right'});
+  const menu = page.locator('.group-call-participant-menu.active');
+  await expect(menu).toBeVisible();
+
+  const update = (fields: {pFlags?: object, [key: string]: unknown}) => page.evaluate(async({peerId, fields}) => {
+    const instance = window.groupCallController.groupCall;
+    const participant = await instance.getParticipantByPeerId(+peerId);
+    (window as any).rootScope.dispatchEvent('group_call_participant', {
+      groupCallId: instance.id,
+      participant: {...participant, ...fields, pFlags: {...participant.pFlags, ...fields.pFlags}}
+    });
+    const {doubleRaf} = await window.e2eImport('/src/helpers/schedulers.ts');
+    await doubleRaf();
+  }, {peerId, fields});
+
+  await update({});
+  await update({active_date: 1, volume: 5000});
+  await expect(menu).toBeVisible();
+
+  await update({pFlags: {muted_by_you: true}});
+  await expect(menu).toBeHidden();
+});
+
 // The call's key opens into a card in the middle of the dimmed panel (fingerprintBadge.tsx), a
 // narrow one here, and folds back into its pill on Escape, which leaves the panel open, or on a
 // click on the dim.
 test('the encryption key opens into a card and folds back on Escape or a click outside', async({page}) => {
   await preparePopupSandbox(page, false);
   expect(await openStory(page, 'call/conference')).toBeNull();
-  const card = page.locator('.conference-encryption-card');
-  const overlay = page.locator('.conference-encryption-overlay');
+  const card = page.locator('.encryption-badge-card');
+  const overlay = page.locator('.encryption-badge-overlay');
   await expect(card).toHaveAttribute('aria-expanded', 'false');
   await expect(overlay).toBeHidden();
   // where the pill rests once the panel has finished opening
@@ -239,7 +342,7 @@ test('the encryption key opens into a card and folds back on Escape or a click o
   await card.click();
   await expect(card).toHaveAttribute('aria-expanded', 'true');
   await expect(overlay).toBeVisible();
-  await expect(page.locator('.conference-encryption-info')).toBeVisible();
+  await expect(page.locator('.encryption-badge-info')).toBeVisible();
   await expect.poll(centerOffset).toBeLessThan(2);
 
   await page.keyboard.press('Escape');
@@ -267,7 +370,7 @@ for(const dir of ['ltr', 'rtl'] as const) test(`the encryption key's pill sits o
   const panel = page.locator('.group-call');
   await expect(panel).toHaveClass(/is-big-layout/);
   await expect(panel).toHaveClass(/is-right-column-shown/);
-  const card = page.locator('.conference-encryption-card');
+  const card = page.locator('.encryption-badge-card');
   const column = page.locator('.group-call > .popup-body');
   const settled = async() => {
     const before = await card.boundingBox();
@@ -310,8 +413,8 @@ for(const dir of ['ltr', 'rtl'] as const) test(`the encryption key's pill sits o
 
   // folding, the pill is carried back by the morph alone: no transition of the track's own on top
   await page.evaluate(() => {
-    const track = document.querySelector('.conference-encryption-track');
-    track.querySelector('.conference-encryption-card').addEventListener('click', () => setTimeout(() => {
+    const track = document.querySelector('.encryption-badge-track');
+    track.querySelector('.encryption-badge-card').addEventListener('click', () => setTimeout(() => {
       (window as any).groupCallTestTransitions = track.getAnimations()
         .filter((animation) => animation instanceof CSSTransition)
         .map((animation) => (animation as CSSTransition).transitionProperty);
@@ -372,7 +475,7 @@ for(const dir of ['ltr', 'rtl'] as const) test(`the encryption key's pill sits o
 test('a pressed pill opens into the card without growing in the last frame', async({page}) => {
   await preparePopupSandbox(page, false);
   expect(await openStory(page, 'call/conference')).toBeNull();
-  const card = page.locator('.conference-encryption-card');
+  const card = page.locator('.encryption-badge-card');
   await expect.poll(async() => {
     const before = await card.boundingBox();
     await page.waitForTimeout(100);
@@ -382,7 +485,7 @@ test('a pressed pill opens into the card without growing in the last frame', asy
 
   // the morph paused as soon as it starts, the press's own transition with it
   await page.evaluate(() => {
-    document.querySelector('.conference-encryption-card').addEventListener('click', () => setTimeout(() => {
+    document.querySelector('.encryption-badge-card').addEventListener('click', () => setTimeout(() => {
       (window as any).groupCallTestAnimations = document.getAnimations();
       (window as any).groupCallTestAnimations.forEach((animation: Animation) => animation.pause());
     }), {once: true});
@@ -396,9 +499,9 @@ test('a pressed pill opens into the card without growing in the last frame', asy
 
   const surfaceAt = (time: number) => page.evaluate((time) => {
     (window as any).groupCallTestAnimations.forEach((animation: Animation) => animation.currentTime = time);
-    const card = document.querySelector('.conference-encryption-card');
-    const topLeft = card.querySelector('.conference-encryption-surface-tl').getBoundingClientRect();
-    const bottomRight = card.querySelector('.conference-encryption-surface-br').getBoundingClientRect();
+    const card = document.querySelector('.encryption-badge-card');
+    const topLeft = card.querySelector('.encryption-badge-surface-tl').getBoundingClientRect();
+    const bottomRight = card.querySelector('.encryption-badge-surface-br').getBoundingClientRect();
     return {width: bottomRight.right - topLeft.left, height: bottomRight.bottom - topLeft.top};
   }, time);
 

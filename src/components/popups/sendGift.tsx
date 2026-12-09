@@ -58,7 +58,6 @@ import {inputStarGiftEquals} from '@appManagers/utils/gifts/inputStarGiftEquals'
 import getStarGiftSendPolicy, {DisallowedGifts} from '@appManagers/utils/gifts/getStarGiftSendPolicy';
 import {updateStarGift} from '@appManagers/utils/gifts/updateStarGift';
 import {ChipTab, ChipTabs} from '@components/chipTabs';
-import tsNow from '@helpers/tsNow';
 import confirmationPopup from '@components/confirmationPopup';
 import {toastNew} from '@components/toast';
 import createStarGiftUpgradePopup from '@components/popups/starGiftUpgrade';
@@ -73,6 +72,7 @@ import Animated from '@helpers/solid/animations';
 import smoothScrollBehavior from '@helpers/dom/smoothScrollBehavior';
 import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import {getServerTime} from '@stores/serverTime';
 
 type GiftOption = MyStarGift | MyPremiumGiftOption;
 
@@ -101,6 +101,8 @@ function isBirthdayNearby(birthday?: Birthday) {
   });
 }
 
+type GiftCategory = 'All' | 'Owned' | 'Collectibles';
+
 function GiftOptionsPage(props: {
   peer: User.user | Chat.channel
   peerId: PeerId
@@ -112,12 +114,12 @@ function GiftOptionsPage(props: {
 
   profileStore: StarGiftsProfileStore
   profileStoreActions: StarGiftsProfileActions
+  initialCategory?: GiftCategory
 }) {
   const [isPinned, setIsPinned] = createSignal(false);
   const isToSelf = props.peerId === rootScope.myId;
 
-  type CategoryName = 'All' | 'Owned' | 'Collectibles';
-  const [category, setCategory] = createSignal<CategoryName>('All');
+  const [category, setCategory] = createSignal<GiftCategory>(props.initialCategory ?? 'All');
 
   let categoriesContainer!: HTMLDivElement;
   let container!: HTMLDivElement;
@@ -182,7 +184,7 @@ function GiftOptionsPage(props: {
 
   const handleCategoryChanged = (it: string) => {
     const wasPinned = isPinned()
-    setCategory(it as CategoryName);
+    setCategory(it as GiftCategory);
 
     fastRaf(() => {
       container.scrollTo({top: categoriesContainer.offsetTop - 56, behavior: wasPinned ? 'instant' : smoothScrollBehavior()});
@@ -231,7 +233,7 @@ function GiftOptionsPage(props: {
       return
     }
 
-    if(gift.locked_until_date > tsNow(true)) {
+    if(gift.locked_until_date > getServerTime()) {
       const result = await rootScope.managers.appGiftsManager.checkCanSendGift(gift.id)
 
       if(result._ === 'payments.checkCanSendGiftResultFail') {
@@ -1101,6 +1103,8 @@ function ChosenGiftPage(props: {
 export default async function showSendGiftPopup(options: {
   peerId: PeerId;
   birthday?: boolean;
+  /** The tab it opens on: the QR screen's "Browse Gifts" opens the store for oneself on the collectibles */
+  category?: GiftCategory;
   resaleParams?: {
     giftId: Long;
     filter?: StarGiftAttribute;
@@ -1209,6 +1213,7 @@ export default async function showSendGiftPopup(options: {
           onClose={() => setShow(false)}
           profileStore={profileStore}
           profileStoreActions={profileStoreActions}
+          initialCategory={options.category}
         />
         <Show when={chosenGift() !== undefined && !(chosenGift() as MyStarGift).isResale}>
           <ChosenGiftPage

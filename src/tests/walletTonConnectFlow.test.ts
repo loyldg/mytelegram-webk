@@ -46,18 +46,19 @@ vi.mock('@lib/rootScope', () => ({default: {myId: 1, managers: fake.managers}}))
 vi.mock('@lib/wallet/walletSession', () => ({
   default: {get: () => fake.session},
   isSendOutcomeUnknown: () => false,
-  walletError: (type: string) => Object.assign(new Error(type), {type}),
-  withTabsLock: (_name: string, _ifAvailable: boolean, task: () => Promise<any>) => task()
+  walletError: (type: string) => Object.assign(new Error(type), {type})
 }));
 
 import {
   answerTonConnectConnect,
   answerTonConnectRequest,
   getStoredTonConnectReply,
+  getTonConnectManifestInfo,
   openTonConnectRequest,
   retryTonConnectReplies
 } from '@lib/wallet/tonConnect';
 import sodium from 'libsodium-wrappers';
+import {DAPP_NAME_SPEECH, DAPP_NAME_SPEECH_CUT} from '@/tests/helpers/dappNames';
 
 const PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about ' +
   'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong';
@@ -226,6 +227,13 @@ describe('TON Connect connect', () => {
       link: link('https://app.example/tonconnect-manifest.json'),
       approve: true
     })).rejects.toMatchObject({failure: 'invalidManifest'});
+  });
+
+  it('names the app on its sheets on one line, no longer than a name, and by its host when nothing is left', () => {
+    const manifest = (name: string) => makeSession({manifest: {_: 'tonConnectManifest', url: 'https://app.example', name}});
+    expect(getTonConnectManifestInfo(manifest(DAPP_NAME_SPEECH + '\u2800'.repeat(1900))).name).toBe(DAPP_NAME_SPEECH_CUT);
+    expect(getTonConnectManifestInfo(manifest('Fragment\n\u202eMarket')).name).toBe('Fragment Market');
+    expect(getTonConnectManifestInfo(manifest('\u200f\n ')).name).toBe('app.example');
   });
 
   it('declines with connect_error under the registered key', async() => {

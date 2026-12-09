@@ -1,39 +1,12 @@
-import {afterEach, describe, expect, it, vi} from 'vitest';
-import {AppUsersManager} from '@appManagers/appUsersManager';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import AppAccountManager from '@appManagers/appAccountManager';
 import '@helpers/peerIdPolyfill';
+import {makeContactsManager, makeTopPeersAnswer, makeTopPeersManager} from '@/tests/helpers/contactsManager';
+import {inputPeerUser} from '@/tests/helpers/dialogFilter';
+import deferred from '@/tests/helpers/deferred';
+import {oneHourInSeconds} from '@lib/constants';
 
-const topPeers = {
-  _: 'contacts.topPeers',
-  categories: [{
-    _: 'topPeerCategoryPeers',
-    category: {_: 'topPeerCategoryCorrespondents'},
-    count: 1,
-    peers: [{_: 'topPeer', peer: {_: 'peerUser', user_id: 10}, rating: 1}]
-  }],
-  users: [] as any[],
-  chats: [] as any[]
-};
-
-function makeUsersManager(topPeersCache: any = {}) {
-  const state = {topPeersCache};
-  const invokeApi = vi.fn();
-  const pushToState = vi.fn();
-  const manager = new AppUsersManager();
-  Object.assign(manager as any, {
-    getTopPeersPromises: {},
-    topPeersFloods: {},
-    users: {},
-    appStateManager: {getState: () => Promise.resolve(state), pushToState},
-    appPeersManager: {getPeer: () => ({})},
-    appChatsManager: {saveApiChats: vi.fn()},
-    peersStorage: {requestPeer: vi.fn()},
-    apiManager: {invokeApi}
-  });
-  (manager as any).saveApiUsers = vi.fn();
-
-  return {manager, state, invokeApi, pushToState};
-}
+const topPeers = makeTopPeersAnswer([10]);
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -41,7 +14,7 @@ afterEach(() => {
 
 describe('suggest frequent contacts', () => {
   it('keeps a disabled answer as an empty list the switch reads as off', async() => {
-    const {manager, state, invokeApi} = makeUsersManager();
+    const {manager, state, invokeApi} = makeTopPeersManager();
     invokeApi.mockResolvedValue({_: 'contacts.topPeersDisabled'});
 
     await expect(manager.getTopPeers('correspondents')).resolves.toEqual([]);
@@ -52,7 +25,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('reads a list as on', async() => {
-    const {manager, state, invokeApi} = makeUsersManager();
+    const {manager, state, invokeApi} = makeTopPeersManager();
     invokeApi.mockResolvedValue(topPeers);
 
     await expect(manager.isTopPeersEnabled()).resolves.toBe(true);
@@ -61,7 +34,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('empties every list when turned off, without asking for them', async() => {
-    const {manager, state, invokeApi, pushToState} = makeUsersManager({
+    const {manager, state, invokeApi, pushToState} = makeTopPeersManager({
       correspondents: {peers: [{id: 10, rating: 1}], cachedTime: Date.now()},
       bots_inline: {peers: [{id: 20, rating: 1}], cachedTime: Date.now()}
     });
@@ -81,7 +54,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('asks for the lists anew when turned back on', async() => {
-    const {manager, state, invokeApi} = makeUsersManager({
+    const {manager, state, invokeApi} = makeTopPeersManager({
       correspondents: {peers: [], cachedTime: Date.now(), disabled: true}
     });
     invokeApi.mockResolvedValueOnce(true).mockResolvedValueOnce(topPeers);
@@ -95,7 +68,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('does not keep a list that was on its way while the switch flipped', async() => {
-    const {manager, state, invokeApi} = makeUsersManager();
+    const {manager, state, invokeApi} = makeTopPeersManager();
     let answer: (value: any) => void;
     invokeApi.mockReturnValueOnce(new Promise((resolve) => answer = resolve)).mockResolvedValueOnce(true);
 
@@ -112,7 +85,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('does not hand out the list from before when the one on its way fails after the switch went off', async() => {
-    const {manager, invokeApi} = makeUsersManager({
+    const {manager, invokeApi} = makeTopPeersManager({
       bots_app: {peers: [{id: 20, rating: 1}], cachedTime: 0}
     });
     let fail: (error: any) => void;
@@ -127,7 +100,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('asks again for a list that was on its way while the switch went on', async() => {
-    const {manager, state, invokeApi} = makeUsersManager({
+    const {manager, state, invokeApi} = makeTopPeersManager({
       correspondents: {peers: [], cachedTime: 0, disabled: true}
     });
     let answer: (value: any) => void;
@@ -148,7 +121,7 @@ describe('suggest frequent contacts', () => {
 
   it('leaves the lists as they were when the server refuses the switch', async() => {
     const cached = {peers: [{id: 10, rating: 1}], cachedTime: Date.now()};
-    const {manager, state, invokeApi} = makeUsersManager({correspondents: cached});
+    const {manager, state, invokeApi} = makeTopPeersManager({correspondents: cached});
     invokeApi.mockRejectedValue({type: 'INTERNAL'});
 
     await expect(manager.toggleTopPeers(false)).rejects.toEqual({type: 'INTERNAL'});
@@ -157,7 +130,7 @@ describe('suggest frequent contacts', () => {
 
   it('asks the server about an empty list kept before the switch was there', async() => {
     // * how a disabled answer used to be kept: nothing says it was one
-    const {manager, state, invokeApi} = makeUsersManager({
+    const {manager, state, invokeApi} = makeTopPeersManager({
       correspondents: {peers: [], cachedTime: Date.now()}
     });
     invokeApi.mockResolvedValue({_: 'contacts.topPeersDisabled'});
@@ -168,7 +141,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('keeps an empty list known to be on for the day', async() => {
-    const {manager, invokeApi} = makeUsersManager({
+    const {manager, invokeApi} = makeTopPeersManager({
       correspondents: {peers: [], cachedTime: Date.now(), disabled: false}
     });
 
@@ -180,7 +153,7 @@ describe('suggest frequent contacts', () => {
     ['nothing kept', {}],
     ['an empty list kept before the switch was there', {correspondents: {peers: [] as any[], cachedTime: Date.now()}}]
   ])('does not know whether it is on when the list cannot be had, with %s, and asks again the next time', async(_, cache) => {
-    const {manager, invokeApi} = makeUsersManager(cache);
+    const {manager, invokeApi} = makeTopPeersManager(cache);
     invokeApi.mockRejectedValueOnce({type: 'INTERNAL'}).mockResolvedValueOnce({_: 'contacts.topPeersDisabled'});
 
     await expect(manager.isTopPeersEnabled()).resolves.toBeUndefined();
@@ -189,7 +162,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('does not know whether it is on while the server says to wait', async() => {
-    const {manager, invokeApi} = makeUsersManager();
+    const {manager, invokeApi} = makeTopPeersManager();
     invokeApi.mockRejectedValue({code: 420, type: 'FLOOD_WAIT_60'});
 
     await expect(manager.isTopPeersEnabled()).resolves.toBeUndefined();
@@ -199,7 +172,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('reads the switch only once the flips on their way are answered', async() => {
-    const {manager, invokeApi} = makeUsersManager({
+    const {manager, invokeApi} = makeTopPeersManager({
       correspondents: {peers: [{id: 10, rating: 1}], cachedTime: Date.now(), disabled: false}
     });
     let answer: (value: any) => void;
@@ -215,7 +188,7 @@ describe('suggest frequent contacts', () => {
   });
 
   it('sends a flip only once the one before is answered, whoever made it', async() => {
-    const {manager, invokeApi} = makeUsersManager();
+    const {manager, invokeApi} = makeTopPeersManager();
     let answer: (value: any) => void;
     invokeApi.mockReturnValueOnce(new Promise((resolve) => answer = resolve)).mockResolvedValueOnce(true);
 
@@ -233,11 +206,79 @@ describe('suggest frequent contacts', () => {
   });
 });
 
+// * a list of frequent peers is served for its day; a tab open longer asks for the next one, and a correspondent taken
+// * out stays out of a list that was on its way then
+describe('a list of frequent peers kept for the day', () => {
+  const HOUR = oneHourInSeconds * 1000;
+  const ALICE = (10 as UserId).toPeerId(false);
+
+  beforeEach(() => {
+    vi.useFakeTimers({toFake: ['Date']});
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('kept from before, is asked for anew once its day is over', async() => {
+    const {manager, invokeApi} = makeTopPeersManager({correspondents: {peers: [{id: 20, rating: 1}], cachedTime: Date.now() - 23 * HOUR}});
+    invokeApi.mockResolvedValue(topPeers);
+
+    await expect(manager.getTopPeers('correspondents')).resolves.toEqual([{id: 20, rating: 1}]);
+    expect(invokeApi).not.toHaveBeenCalled();
+
+    vi.setSystemTime(Date.now() + 2 * HOUR);
+    await expect(manager.getTopPeers('correspondents')).resolves.toEqual([{id: ALICE, rating: 1}]);
+    expect(invokeApi).toHaveBeenCalledOnce();
+  });
+
+  it('asked for, is served for its day and asked for once more after it', async() => {
+    const {manager, invokeApi} = makeTopPeersManager();
+    invokeApi.mockResolvedValue(topPeers);
+
+    await manager.getTopPeers('correspondents');
+    vi.setSystemTime(Date.now() + 23 * HOUR);
+    await manager.getTopPeers('correspondents');
+    expect(invokeApi).toHaveBeenCalledOnce();
+
+    vi.setSystemTime(Date.now() + 2 * HOUR);
+    await manager.getTopPeers('correspondents');
+    await manager.getTopPeers('correspondents');
+    expect(invokeApi).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['one correspondent', [10], [10, 20], [20]],
+    ['two correspondents, one after the other', [10, 30], [10, 20, 30], [20]]
+  ])('on its way while %s is taken out, is asked for anew and keeps them out', async(_, removed, before, after) => {
+    const {manager, state, invokeApi} = makeTopPeersManager({correspondents: {peers: [{id: ALICE, rating: 1}], cachedTime: Date.now() - 25 * HOUR}});
+    (manager as any).appPeersManager.getInputPeerById = (peerId: PeerId) => inputPeerUser(peerId);
+    const onItsWay = deferred<any>();
+    let lists = 0;
+    invokeApi.mockImplementation((method: string) => {
+      if(method !== 'contacts.getTopPeers') return Promise.resolve(true);
+      // * the first, from before the resets, is held back until they are done; the next is the server's after them
+      return ++lists === 1 ? onItsWay.promise : Promise.resolve(makeTopPeersAnswer(after));
+    });
+
+    const refresh = manager.getTopPeers('correspondents');
+    await vi.waitFor(() => expect(lists).toBe(1));
+    for(const id of removed) {
+      await manager.resetTopPeerRating((id as UserId).toPeerId(false));
+    }
+    onItsWay.resolve(makeTopPeersAnswer(before));
+
+    await expect(refresh).resolves.toEqual(after.map((id) => ({id, rating: 1})));
+    expect(state.topPeersCache.correspondents.peers.map((topPeer: {id: PeerId}) => topPeer.id)).toEqual(after);
+    expect(lists).toBe(2);
+  });
+});
+
 describe('ask a question', () => {
   const supportUser = {_: 'user', id: 4244000, pFlags: {support: true}};
 
   const makeSupportManager = () => {
-    const {manager} = makeUsersManager();
+    const {manager} = makeContactsManager();
     const users: Record<string, any> = (manager as any).users;
     const invokeApiSingleProcess = vi.fn(async({method, processResult}: any) => {
       expect(method).toBe('help.getSupport');

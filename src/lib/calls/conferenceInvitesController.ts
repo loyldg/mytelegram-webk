@@ -34,7 +34,7 @@ import GROUP_CALL_STATE from '@lib/calls/groupCallState';
 import {CALL_REQUEST_TIMEOUT} from '@lib/calls/constants';
 import {getConferenceCallState} from '@lib/calls/helpers/conferenceCallAction';
 import sameInputGroupCall from '@lib/calls/helpers/sameInputGroupCall';
-import {preloadNoiseSuppression} from '@lib/calls/noiseSuppression/noiseSuppression';
+import preloadCallAssets from '@lib/calls/helpers/preloadCallAssets';
 import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {CallAccount, captureCallAccount, getCallAccountOf} from '@lib/calls/callAccount';
 import {getCurrentAccount} from '@lib/accounts/getCurrentAccount';
@@ -130,9 +130,11 @@ export class ConferenceInvitesController extends EventListenerBase<{
       }
     });
 
-    // A call that starts while an invitation is ringing takes the device over,
-    // so the invitation cannot stay pending — it is declined, the same way an
-    // invitation that arrives during a call is (calls_instance.cpp:1193).
+    // The first to ring holds the device (calls_instance.cpp:1193): an incoming call that comes while an
+    // invitation rings is busy before it rings (CallsController asks), and an invitation that comes during a call
+    // is declined (`ring`). A call the user places or joins meanwhile takes the device over, so the invitation
+    // cannot stay pending — it is declined.
+    callsController.addEventListener('isRingingElsewhere', () => this.isRinging);
     callsController.addEventListener('instance', () => this.declineWhileBusy());
     groupCallsController.addEventListener('instance', () => this.declineWhileBusy());
   }
@@ -323,7 +325,7 @@ export class ConferenceInvitesController extends EventListenerBase<{
     }
 
     this.audioAsset.play({name: 'incoming', loop: true});
-    preloadNoiseSuppression();
+    preloadCallAssets();
 
     // * an invitation whose ending the tab may have missed (see missedHistory) rings out on its own
     const ringOut = window.setTimeout(() => {
@@ -349,7 +351,9 @@ export class ConferenceInvitesController extends EventListenerBase<{
         this.ringing.delete(conferenceId);
       }
 
-      if(!this.ringing.size) {
+      // * the tone player is shared with the 1-on-1 call: one that came in or started while this invitation rang
+      // * (and had it declined) owns the sound now
+      if(!this.ringing.size && !callsController.currentCall) {
         this.audioAsset.stop();
       }
     });

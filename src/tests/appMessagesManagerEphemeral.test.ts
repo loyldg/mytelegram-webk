@@ -6,6 +6,7 @@ import {AppMessagesManager, HistoryStorage, MessagesStorage} from '@appManagers/
 import {AppMessagesIdsManager} from '@appManagers/appMessagesIdsManager';
 import {EPHEMERAL_MESSAGE_ID_OFFSET} from '@appManagers/constants';
 import getServerMessageId from '@appManagers/utils/messageId/getServerMessageId';
+import noop from '@helpers/noop';
 import {BotInfo, Document, EphemeralMessage, InputRichMessage, Message, MessageEntity, ReplyMarkup, RichMessage, Updates} from '@layer';
 
 const CHAT_ID = 777 as ChatId;
@@ -100,6 +101,7 @@ function makeManager() {
       isChannel: () => true,
       isForum: () => true,
       isBotforum: () => false,
+      isSavedDialog: () => false,
       canManageDirectMessages: () => false
     },
     appProfileManager: {
@@ -670,13 +672,48 @@ describe('AppMessagesManager ephemeral messages', () => {
     expect(errorEvents()).toHaveLength(2);
   });
 
-  it('preserves explicit ephemeral intent when a shortcut replaces the command text', async() => {
-    const {manager} = makeManager();
+  // * an ephemeral send is recorded, an ordinary one throws
+  const watchSendPaths = (manager: ReturnType<typeof makeManager>['manager']) => {
     const sendEphemeralMessage = vi.fn(() => Promise.resolve());
     manager.sendEphemeralMessage = sendEphemeralMessage;
     manager.generateOutgoingMessage = vi.fn(() => {
       throw new Error('public send path reached');
     });
+    return sendEphemeralMessage;
+  };
+
+  it('sends the contact a keyboard of an ephemeral message asked for to its bot alone', async() => {
+    const {baseHistory, manager} = makeManager();
+    const sendEphemeralMessage = watchSendPaths(manager);
+    manager.appUsersManager.getContactMediaInput = (userId: UserId) => ({
+      _: 'inputMediaContact',
+      phone_number: '15550001234',
+      first_name: 'Me',
+      last_name: '',
+      vcard: '',
+      user_id: userId
+    });
+    manager.onUpdateNewEphemeralMessage({_: 'updateNewEphemeralMessage', message: makeEphemeralMessage(45, {
+      reply_markup: {_: 'replyKeyboardMarkup', pFlags: {}, rows: []}
+    })});
+
+    await manager.sendContact({
+      peerId: PEER_ID,
+      replyToMsgId: baseHistory.replyMarkup.mid,
+      contactPeerId: SELF_ID.toPeerId(false)
+    }).catch(noop);
+
+    expect(manager.generateOutgoingMessage).not.toHaveBeenCalled();
+    expect(sendEphemeralMessage).toHaveBeenCalledWith(expect.objectContaining({
+      peerId: PEER_ID,
+      receiverId: BOT_ID,
+      media: expect.objectContaining({_: 'inputMediaContact', phone_number: '15550001234'})
+    }));
+  });
+
+  it('preserves explicit ephemeral intent when a shortcut replaces the command text', async() => {
+    const {manager} = makeManager();
+    const sendEphemeralMessage = watchSendPaths(manager);
 
     await manager.sendOther({
       peerId: PEER_ID,
@@ -1406,6 +1443,29 @@ describe('AppMessagesManager ephemeral messages', () => {
     // replaced, not mutated: only top-level writes reach the mirror
     expect(baseHistory.replyMarkup).not.toBe(asked);
     expect((baseHistory.replyMarkup as ReplyMarkup.replyKeyboardForceReply).pFlags.hidden).toBe(true);
+
+    // a photo with no text answers it too (tdesktop's lastForceReplyReplied)
+    manager.mergeReplyKeyboard(baseHistory, make(703, now + 3, {
+      reply_markup: {_: 'replyKeyboardForceReply', pFlags: {}}
+    }));
+    expect(manager.mergeReplyKeyboard(baseHistory, make(704, now + 4, {
+      pFlags: {out: true},
+      media: {_: 'messageMediaPhoto', pFlags: {}},
+      reply_to_mid: 703
+    }))).toBe(true);
+    expect((baseHistory.replyMarkup as ReplyMarkup.replyKeyboardForceReply).pFlags.hidden).toBe(true);
+
+    // a pin of the prompt answers nothing, though its service message points at the prompt as well
+    manager.mergeReplyKeyboard(baseHistory, make(705, now + 5, {
+      reply_markup: {_: 'replyKeyboardForceReply', pFlags: {}}
+    }));
+    expect(manager.mergeReplyKeyboard(baseHistory, {
+      ...make(706, now + 6, {pFlags: {out: true}, reply_to_mid: 705}),
+      _: 'messageService',
+      action: {_: 'messageActionPinMessage'}
+    } as any as Message.message)).toBe(false);
+    expect(baseHistory.replyMarkup?.mid).toBe(705);
+    expect((baseHistory.replyMarkup as ReplyMarkup.replyKeyboardForceReply).pFlags.hidden).toBeFalsy();
   });
 
   describe('welcome messages (layer 229)', () => {

@@ -11,6 +11,7 @@ import IDBStorage from '@lib/files/idb';
 import {logger, Logger} from '@lib/logger';
 import MTProtoMessagePort from '@lib/mainWorker/mainMessagePort';
 import EncryptionKeyStore from '@lib/passcode/keyStore';
+import {getMiddleware} from '@helpers/middleware';
 
 
 export interface StorageLayer {
@@ -44,6 +45,20 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
 
   private loadingDataPromise: Promise<unknown>;
 
+  /**
+   * The store could not be read when it was opened, which is not the same as one with nothing in it: what is in memory
+   * then is only what was written since, and written as it is it would take the place of all that is kept (the
+   * accounts' auth keys, in `localStorage__encrypted`). The next write reads the store again first
+   */
+  private unread: boolean;
+  private deletedWhileUnread = new Set<string>();
+  /**
+   * Moved in meanwhile from the unencrypted store (`mergeDecrypted`) and not written since: what is kept is newer
+   */
+  private mergedWhileUnread = new Set<string>();
+  // * a clear cleans it: a write after a change of what was there before the clear must not land after it
+  private clearsMiddleware = getMiddleware();
+
   private constructor(private db: T, private encryptedStoreName: T['stores'][number]['encryptedName']) {
     this.storage = new IDBStorage(db, encryptedStoreName);
     this.log = logger(`encrypted-storage-${encryptedStoreName}`)
@@ -62,7 +77,10 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
     return `${dbName}**${storeName}`;
   }
 
-  private static async encrypt(data: StoredData): Promise<Uint8Array | null> {
+  /**
+   * `data` as JSON under the passcode's key, nothing for nothing
+   */
+  public static async encrypt(data: StoredData): Promise<Uint8Array | null> {
     if(!Object.keys(data).length) return null;
 
     const key = await EncryptionKeyStore.get();
@@ -80,7 +98,10 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
     return result;
   }
 
-  private static async decrypt(data: Uint8Array): Promise<StoredData> {
+  /**
+   * Transfers `data`'s buffer
+   */
+  public static async decrypt(data: Uint8Array): Promise<StoredData> {
     const key = await EncryptionKeyStore.get();
 
     const result = await cryptoMessagePort.invokeCryptoNew({
@@ -112,9 +133,20 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
     await this.waitToLoad();
   }
 
+  /**
+   * Whether anything is written in the store: what is in memory is empty as well when that could not be read
+   */
+  public async hasStored() {
+    const stored = await this.storage.get(EncryptedStorageLayer.STORAGE_KEY);
+    return stored !== undefined && stored !== null;
+  }
+
   public async loadDecrypted(data: StoredData) {
-    this.log('loading decrypted', data);
+    // * the names only: the values are what the passcode protects (the accounts' auth keys among them), and a log may
+    // * be collected and sent (Settings -> Experimental)
+    this.log('loading decrypted', Object.keys(data));
     this.data = data;
+    this.setRead(); // * all of it, as it is to be kept
     await this.saveToIDB();
   }
 
@@ -125,7 +157,13 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
   public async mergeDecrypted(data: StoredData) {
     await this.ensureLoaded();
 
-    this.log('merging decrypted', data);
+    this.log('merging decrypted', Object.keys(data));
+    if(this.unread) {
+      for(const name in data) {
+        if(!(name in this.data)) this.mergedWhileUnread.add(name);
+      }
+    }
+
     this.data = {...data, ...this.data};
     await this.saveToIDB();
   }
@@ -134,13 +172,35 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
     if(this.loadingDataPromise) return this.loadingDataPromise;
   }
 
-  private saveToIDB = async() => {
+  /**
+   * Loaded, and read again first if it could not be read (`readBeforeWriting`): false while it still cannot be
+   */
+  private async loadReadable() {
     await this.waitToLoad();
+    return !this.unread || this.readBeforeWriting();
+  }
+
+  /**
+   * `afterChange`: a write after a change waits for the next one when the store still cannot be read. One asked for
+   * directly (a store moved in, re-encrypted) is written all the same, as it always was: its caller lets go of the
+   * source after it, and the store it fills is new more often than not (the passcode just turned on)
+   */
+  private saveToIDB = async(afterChange?: boolean) => {
+    const middleware = this.clearsMiddleware.get();
+    if(!(await this.loadReadable()) && afterChange) {
+      return;
+    }
 
     const startTime = performance.now();
 
 
     const encryptedData = await EncryptedStorageLayer.encrypt(this.data);
+    // * cleared meanwhile (signing out): what was encrypted went with the store. A write asked for directly is written
+    // * all the same, as it always was: its caller lets go of the source of what it carries after it
+    if(afterChange && !middleware()) {
+      return;
+    }
+
     if(!encryptedData) { // * nothing left to store, the previous value must not stay behind
       await this.storage.delete(EncryptedStorageLayer.STORAGE_KEY);
       return;
@@ -171,25 +231,69 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
   };
 
   private saveToIDBThrottled = asyncThrottle(
-    () => this.saveToIDB(),
+    () => this.saveToIDB(true),
     EncryptedStorageLayer.STORAGE_THROTTLE_TIME_MS
   );
 
-  private async loadFromIDB() {
-    try {
-      const storageData = await this.storage.get(EncryptedStorageLayer.STORAGE_KEY);
+  /**
+   * What is kept, decrypted: nothing when nothing is kept or it cannot be decrypted. Throws when the store cannot be read
+   */
+  private async readStored(): Promise<StoredData> {
+    const storageData = await this.storage.get(EncryptedStorageLayer.STORAGE_KEY);
 
+    try {
       if(storageData === null || storageData === undefined) throw null;
       if(!(storageData instanceof Uint8Array)) throw new Error('Stored data in encrypted store is not a Uint8Array'); // Should not happen but anyway))
 
-      const decrypted = await EncryptedStorageLayer.decrypt(storageData);
-      this.data = decrypted;
+      return await EncryptedStorageLayer.decrypt(storageData);
     } catch(error) {
       if(error) this.log(error);
+      return {};
+    }
+  }
+
+  private async loadFromIDB() {
+    try {
+      this.data = await this.readStored();
+      this.setRead();
+    } catch(error) {
+      this.log.error('cannot read the store', error);
       this.data = {};
+      this.unread = true;
     }
 
     return this.data;
+  }
+
+  private setRead() {
+    this.unread = false;
+    this.deletedWhileUnread.clear();
+    this.mergedWhileUnread.clear();
+  }
+
+  /**
+   * What is kept goes under what was written since the store could not be read, over what was moved in since, without
+   * what was deleted since. False while it still cannot be read
+   */
+  private async readBeforeWriting() {
+    let stored: StoredData;
+    try {
+      stored = await this.readStored();
+    } catch(error) {
+      this.log.error('cannot read the store again', error);
+      return false;
+    }
+
+    if(this.unread) { // * not read meanwhile, by a write before this one
+      this.data = {...stored, ...this.data};
+      this.mergedWhileUnread.forEach((name) => {
+        if(name in stored) this.data[name] = stored[name];
+      });
+      this.deletedWhileUnread.forEach((name) => delete this.data[name]);
+      this.setRead();
+    }
+
+    return true;
   }
 
   public async reEncrypt() {
@@ -204,6 +308,8 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
 
     names.forEach((name, idx) => {
       this.data[name] = values[idx];
+      this.deletedWhileUnread.delete(name);
+      this.mergedWhileUnread.delete(name);
     });
 
     this.saveToIDBThrottled();
@@ -215,8 +321,15 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
     return entryNames.map((entryName) => this.data[entryName]);
   }
 
+  /**
+   * Everything kept - what moving the store out (the passcode turned off) copies before it clears the store. One that
+   * could not be read is read again here, and throws while it still cannot: taken for an empty one, nothing would be
+   * copied and what it keeps would be cleared for good
+   */
   public async getAllEntries(): Promise<IDBStorage.Entries> {
-    await this.waitToLoad();
+    if(!(await this.loadReadable())) {
+      throw new Error('the store cannot be read');
+    }
 
     return Object.entries(this.data);
   }
@@ -239,6 +352,7 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
     const names = toArray(entryName);
     names.forEach(name => {
       delete this.data[name];
+      if(this.unread) this.deletedWhileUnread.add(name);
     });
 
     this.saveToIDBThrottled();
@@ -247,7 +361,9 @@ export default class EncryptedStorageLayer<T extends Database<any>> implements S
   public async clear(): Promise<void> {
     // await this.waitToLoad();
 
+    this.clearsMiddleware.clean();
     this.data = {};
+    this.setRead(); // * nothing kept is to come back
     await this.storage.clear();
   }
 }

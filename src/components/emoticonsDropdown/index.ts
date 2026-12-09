@@ -24,6 +24,9 @@ import {attachClickEvent, simulateClickEvent} from '@helpers/dom/clickEvent';
 import overlayCounter from '@helpers/overlayCounter';
 import {getAppWindow, getOverlayRoot} from '@helpers/appWindow';
 import noop from '@helpers/noop';
+import liteMode from '@helpers/liteMode';
+import Modes from '@config/modes';
+import {KEYBOARD_DURATION} from '@components/chat/keyboardTiming';
 import {FocusDirection, ScrollOptions} from '@helpers/fastSmoothScroll';
 import BezierEasing from '@vendor/bezierEasing';
 import RichInputHandler from '@helpers/dom/richInputHandler';
@@ -128,6 +131,11 @@ export class EmoticonsDropdown extends DropdownHover {
 
   private destroyed: boolean;
 
+  // * under the field it goes down with it (`ChatInput.onEmoticonsClose`), laid out until it is gone
+  protected getCloseDelay(delay: number) {
+    return this.element.classList.contains('is-under') && liteMode.isAvailable('motion') ? KEYBOARD_DURATION : delay;
+  }
+
   constructor(options: {
     customParentElement?: HTMLElement | (() => HTMLElement),
     // customAnchorElement?: HTMLElement,
@@ -156,6 +164,7 @@ export class EmoticonsDropdown extends DropdownHover {
     };
 
     this.addEventListener('open', async() => {
+      this.element.inert = false;
       if(IS_TOUCH_SUPPORTED) {
         // this.chatInput.saveScroll();
         if(blurActiveElement()) {
@@ -210,6 +219,8 @@ export class EmoticonsDropdown extends DropdownHover {
     });
 
     this.addEventListener('close', () => {
+      // * nothing in it is reached by Tab as it goes (a press neither: _emojiDropdown.scss)
+      if(Modes.a11y) this.element.inert = true;
       this.lazyLoadQueue.lock();
 
       // нужно залочить группу и выключить стикеры

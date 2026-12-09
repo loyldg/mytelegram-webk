@@ -4,9 +4,10 @@ import {
   tableDocument,
   currentTable
 } from '@/tests/helpers/chatInputEditorHarness';
+import {dispatchPaste} from '@/tests/helpers/chatInputEditor';
 import type {JSONContent} from '@tiptap/core';
 import {Slice} from '@tiptap/pm/model';
-import {AllSelection, TextSelection} from '@tiptap/pm/state';
+import {AllSelection, Plugin, TextSelection} from '@tiptap/pm/state';
 import {CellSelection} from '@tiptap/pm/tables';
 import {createChatInputEditorTestData} from '@components/chat/inputEditor/testData';
 import {copiedRange} from '@components/chat/inputEditor/selectionSlice';
@@ -34,6 +35,47 @@ describe('Tiptap chat input editor: Clipboard', () => {
     tiptap.commands.setContent(tableDocument([['A', 'B'], ['C', 'D']]));
     tiptap.commands.setTextSelection(4);
     expect(handlePaste?.(tiptap.view, pasteEvent('<p>cell text</p>'), Slice.empty)).toBe(false);
+  });
+
+  test.each([
+    ['HTML', 'transformPastedHTML'],
+    ['plain text', 'transformPastedText']
+  ] as const)('keeps from the browser a paste whose %s could not be read', (_name, hook) => {
+    const {editor, input} = mountEditor();
+    // ProseMirror prevents the default once it has read the clipboard: a reader that throws on the way would
+    // leave the clipboard's HTML to the browser, which puts it into the field as it is
+    (editor as TiptapEditorInternals).editor.registerPlugin(new Plugin({props: {
+      [hook]: () => {
+        throw new Error('unreadable');
+      }
+    }}));
+    const errors: string[] = [];
+    const onError = (event: ErrorEvent) => {
+      errors.push(event.error?.message);
+      event.preventDefault();
+    };
+    window.addEventListener('error', onError);
+    const event = dispatchPaste(input, hook === 'transformPastedHTML' ? '<p>text</p>' : '', 'text');
+    window.removeEventListener('error', onError);
+
+    expect(errors).toEqual(['unreadable']);
+    expect(event.defaultPrevented).toBe(true);
+    expect(editor.getRichValue().value).toBe('');
+  });
+
+  // a field has no forms: a pasted one is the block it is read as, with what is in it and its formatting
+  test.each([
+    ['side by side', (tag: string) => `<${tag}>one</${tag}><${tag}>two</${tag}>`, 'one\ntwo'],
+    ['formatted', (tag: string) => `<p>A</p><${tag} style="font-weight: bold">B</${tag}>`, 'A\nB']
+  ])('pastes forms %s as the blocks they are', (_name, html, text) => {
+    const pasted = (tag: string) => {
+      const {editor, input} = mountEditor();
+      dispatchPaste(input, html(tag), text);
+      const value = editor.getRichValue();
+      editor.destroy();
+      return value;
+    };
+    expect(pasted('form')).toEqual(pasted('div'));
   });
 
   test.each([false, true])('pastes only the HTML clipboard fragment, plainOnly=%s', (plainOnly) => {
@@ -106,17 +148,10 @@ describe('Tiptap chat input editor: Clipboard', () => {
   ])('parses $entity Markdown in a fallback paste after an internal clipboard paste', ({text, value, entity}) => {
     const {editor, input} = mountEditor();
     const tiptap = (editor as TiptapEditorInternals).editor;
-    const paste = (html: string, text: string) => {
-      const event = new Event('paste', {bubbles: true, cancelable: true});
-      Object.defineProperty(event, 'clipboardData', {value: {
-        getData: (type: string) => type === 'text/html' ? html : type === 'text/plain' ? text : ''
-      }});
-      input.dispatchEvent(event);
-    };
-    paste('<p data-pm-slice="1 1 []">internal</p>', 'internal');
+    dispatchPaste(input, '<p data-pm-slice="1 1 []">internal</p>', 'internal');
     tiptap.commands.setContent({type: 'doc', content: [{type: 'paragraph'}]});
 
-    paste(`<html><body><p>${text}</p><footer>Outside the selection</footer></body></html>`, text);
+    dispatchPaste(input, `<html><body><p>${text}</p><footer>Outside the selection</footer></body></html>`, text);
 
     expect(editor.getRichValue()).toMatchObject({
       value,

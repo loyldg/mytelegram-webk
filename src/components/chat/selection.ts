@@ -35,6 +35,7 @@ import {AppManagers, ReadingManagers} from '@lib/managers';
 import {attachContextMenuListener} from '@helpers/dom/attachContextMenuListener';
 import {Message} from '@layer';
 import {makeFullMid} from '@appManagers/utils/messages/fullMid';
+import {isTempId} from '@appManagers/utils/messages/isTempId';
 import flatten from '@helpers/array/flatten';
 import IS_STANDALONE from '@environment/standalone';
 import {toastNew} from '@components/toast';
@@ -46,8 +47,10 @@ import {
 } from '@components/chat/selectionRange';
 import {ChatType} from './chatType';
 import ChatInputPlate from '@components/chat/controlPlate';
+import {isWidgetTarget} from '@lib/widgetSandbox/gestures';
 import isSameMessageSelectionGroup, {getMessageSelectionGroup} from '@components/chat/isSameMessageSelectionGroup';
 import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
+import rootScope from '@lib/rootScope';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
 
 const accumulateMapSet = <T extends {size: number}>(map: Map<any, T>) => {
@@ -79,7 +82,7 @@ export class AppSelection extends EventListenerBase<{
   protected getElementFromTarget: (target: HTMLElement) => HTMLElement;
   protected verifyTarget: (e: MouseEvent, target: HTMLElement) => boolean;
   protected verifyMouseMoveTarget: (e: MouseEvent, element: HTMLElement, selecting: boolean) => boolean;
-  protected verifyTouchLongPress: () => boolean;
+  protected verifyTouchLongPress: (target: HTMLElement) => boolean;
   protected targetLookupClassName: string;
   protected lookupBetweenParentClassName: string;
   protected lookupBetweenElementsQuery: string;
@@ -94,7 +97,7 @@ export class AppSelection extends EventListenerBase<{
    */
   protected dragThreshold = 0;
 
-  protected onTouchLongPress: (e: Event) => void;
+  protected onTouchLongPress: () => void;
 
   constructor(options: {
     managers: ReadingManagers,
@@ -138,33 +141,7 @@ export class AppSelection extends EventListenerBase<{
       attachContextMenuListener({
         element: listenElement,
         callback: (e) => {
-          if(
-            this.isSelecting ||
-            (e.target as HTMLElement).closest('reaction-element') ||
-            (this.verifyTouchLongPress && !this.verifyTouchLongPress())
-          ) return;
-
-          this.onTouchLongPress?.(e);
-
-          // * these two lines will fix instant text selection on iOS Safari
-          document.body.classList.add('no-select'); // * need no-select on body because chat-input transforms in channels
-          listenElement.addEventListener('touchend', (e) => {
-            cancelEvent(e); // ! this one will fix propagation to document loader button, etc
-            document.body.classList.remove('no-select');
-
-            // this.chat.bubbles.onBubblesClick(e);
-          }, {once: true, capture: true});
-
-          if(IS_MOBILE_SAFARI && IS_STANDALONE) {
-            listenElement.addEventListener('mousedown', cancelEvent, {once: true, capture: true});
-          }
-
-          cancelSelection();
-          cancelEvent(e as any);
-          const element = this.getElementFromTarget(e.target as HTMLElement);
-          if(element) {
-            this.toggleByElement(element);
-          }
+          if(this.holdOn(e.target as HTMLElement)) cancelEvent(e as any);
         },
         listenerSetter
       });
@@ -173,6 +150,63 @@ export class AppSelection extends EventListenerBase<{
     }
 
     listenerSetter.add(listenElement)('mousedown', this.onMouseDown);
+  }
+
+  /**
+   * A finger held on `target` — the touch screen's long press, or one a widget's renderer gave the bubble at the
+   * shared gesture policy's moment: the selection starts with its message, or toggles it. The finger is still down.
+   * Returns what ends the hold (none: it selects nothing), for a press let go where this document does not see it (in a
+   * widget's frame); one it sees ends it by itself.
+   */
+  public holdOn(target: HTMLElement): (() => void) | undefined {
+    const listenElement = this.listenElement;
+    if(
+      !listenElement ||
+      this.isSelecting ||
+      target.closest('reaction-element') ||
+      (this.verifyTouchLongPress && !this.verifyTouchLongPress(target))
+    ) return;
+
+    this.onTouchLongPress?.();
+
+    // * these two lines will fix instant text selection on iOS Safari
+    document.body.classList.add('no-select'); // * need no-select on body because chat-input transforms in channels
+    // * until the press ends, however it does: a finger's with its touch, a pen's or a mouse's (a widget's hold) with its
+    // * pointer, which may be let go anywhere in the document
+    const doc = listenElement.ownerDocument;
+    const release = () => {
+      document.body.classList.remove('no-select');
+      listenElement.removeEventListener('touchend', onTouchEnd, {capture: true});
+      listenElement.removeEventListener('touchcancel', release, {capture: true});
+      doc.removeEventListener('pointerup', onPointerEnd, {capture: true});
+      doc.removeEventListener('pointercancel', onPointerEnd, {capture: true});
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      cancelEvent(e); // ! this one will fix propagation to document loader button, etc
+      release();
+
+      // this.chat.bubbles.onBubblesClick(e);
+    };
+    // * a finger's pointer goes before its touchend, which has to be cancelled
+    const onPointerEnd = (e: PointerEvent) => {
+      if(e.pointerType !== 'touch') release();
+    };
+    listenElement.addEventListener('touchend', onTouchEnd, {capture: true});
+    listenElement.addEventListener('touchcancel', release, {capture: true});
+    doc.addEventListener('pointerup', onPointerEnd, {capture: true});
+    doc.addEventListener('pointercancel', onPointerEnd, {capture: true});
+
+    if(IS_MOBILE_SAFARI && IS_STANDALONE) {
+      listenElement.addEventListener('mousedown', cancelEvent, {once: true, capture: true});
+    }
+
+    cancelSelection();
+    const element = this.getElementFromTarget(target);
+    if(element) {
+      this.toggleByElement(element);
+    }
+
+    return release;
   }
 
   private onMouseDown = (e: MouseEvent) => {
@@ -752,8 +786,28 @@ export class SearchSelection extends AppSelection {
     replaceContent(this.selectionCountEl, i18n('messages', [length]));
     this.selectionGotoBtn.classList.toggle('hide', length !== 1);
     this.selectionForwardBtn.classList.toggle('hide', cantForward);
-    this.selectionDeleteBtn && this.selectionDeleteBtn.classList.toggle('hide', cantDelete);
+    this.selectionDeleteBtn && this.selectionDeleteBtn.classList.toggle('hide', cantDelete || this.getDeletePeerId() === undefined);
   };
+
+  /**
+   * The chat the selected messages are deleted in. A profile's Saved tab lists Saved Messages from it, whose ids are
+   * not the profile chat's; the other tabs list the profile's chat, with the group a supergroup was made of, whose
+   * ids deleteMessages splits off by itself. A selection outlives a switch of tabs, so it may hold both kinds: then
+   * there is none
+   */
+  private getDeletePeerId() {
+    let deletePeerId: PeerId;
+    for(const peerId of this.selectedMids.keys()) {
+      const chatPeerId = peerId === rootScope.myId ? peerId : this.searchSuper.searchContext.peerId;
+      if(deletePeerId !== undefined && deletePeerId !== chatPeerId) {
+        return;
+      }
+
+      deletePeerId = chatPeerId;
+    }
+
+    return deletePeerId;
+  }
 
   protected onToggleSelection = (forwards: boolean, animate: boolean) => {
     SetTransition({
@@ -826,7 +880,11 @@ export class SearchSelection extends AppSelection {
         if(this.isPrivate) {
           this.selectionDeleteBtn = ButtonIcon(`delete danger ${BASE_CLASS}-delete`, {ariaLabel: 'Delete'});
           attachClickEvent(this.selectionDeleteBtn, () => {
-            const peerId = this.searchSuper.searchContext.peerId;
+            const peerId = this.getDeletePeerId();
+            if(peerId === undefined) {
+              return;
+            }
+
             showDeleteMessagesPopup(
               peerId,
               this.getSelectedMids(),
@@ -879,6 +937,19 @@ export default class ChatSelection extends AppSelection {
     return !!this.reportSelectionData;
   }
 
+  /**
+   * The chat the selected messages are deleted in: the open one, except in a search over other chats, where a found
+   * message is of its own chat (the open chat's number for it is another message) and found messages of several chats
+   * have none in common - the delete popup asks about one chat
+   */
+  private get deletePeerId(): PeerId {
+    if(!this.chat.isOtherChatsSearch) {
+      return this.chat.peerId;
+    }
+
+    return this.selectedMids.size === 1 ? this.selectedMids.keys().next().value : undefined;
+  }
+
   constructor(
     private chat: Chat,
     private bubbles: ChatBubbles,
@@ -905,7 +976,8 @@ export default class ChatSelection extends AppSelection {
           !this.selectedMids.size;
         return !bad;
       },
-      verifyTouchLongPress: () => !this.chat.input.recording,
+      // * a hold over a widget is the shared gesture policy's: its renderer gives the bubble's to `holdOn` (on the bubble)
+      verifyTouchLongPress: (target) => !this.chat.input.recording && !isWidgetTarget(target),
       targetLookupClassName: 'bubble',
       lookupBetweenParentClassName: 'bubbles-inner',
       lookupBetweenElementsQuery: '.bubble:not(.is-multiple-documents), .grouped-item',
@@ -1119,6 +1191,9 @@ export default class ChatSelection extends AppSelection {
       // * rules them out of the choose-messages flow too (HistoryItem::suggestReport)
       !(this.isReportSelection && bubble.classList.contains('service')) &&
       !bubble.classList.contains('is-outgoing') &&
+      // * a message with no id on the server yet, as a bot's answer still streamed in: whatever is done to the
+      // * selection names messages to the server
+      !isTempId(+bubble.dataset.mid) &&
       !bubble.classList.contains('is-error') &&
       !bubble.classList.contains('bubble-first') &&
       !bubble.classList.contains('avoid-selection') &&
@@ -1162,6 +1237,8 @@ export default class ChatSelection extends AppSelection {
   }
 
   protected onToggleSelection = async(forwards: boolean, animate: boolean) => {
+    // * the selection's actions stand in the composer, which the theme picker stands in for
+    if(forwards) this.chat.themeChooser?.close();
     // Every plate is the same width now, so this just cross-fades.
     await this.chat.input.center(animate);
 
@@ -1240,8 +1317,13 @@ export default class ChatSelection extends AppSelection {
         // Left slot — delete.
         this.selectionDeleteBtn = ButtonIcon('delete danger selection-container-delete', {ariaLabel: 'Delete'});
         attachClickEvent(this.selectionDeleteBtn, () => {
+          const peerId = this.deletePeerId;
+          if(peerId === undefined) {
+            return;
+          }
+
           showDeleteMessagesPopup(
-            this.chat.peerId,
+            peerId,
             this.getSelectedMids(),
             this.chat.type,
             () => {
@@ -1307,7 +1389,7 @@ export default class ChatSelection extends AppSelection {
 
     this.selectionSendNowBtn?.toggleAttribute('disabled', cantSend);
     this.selectionForwardBtn?.toggleAttribute('disabled', cantForward);
-    this.selectionDeleteBtn?.toggleAttribute('disabled', cantDelete);
+    this.selectionDeleteBtn?.toggleAttribute('disabled', cantDelete || this.deletePeerId === undefined);
     this.selectionReportBtn?.toggleAttribute('disabled', !length);
   };
 

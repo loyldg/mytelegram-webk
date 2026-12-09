@@ -32,7 +32,8 @@ vi.mock('@components/stargifts/canManageGifts', () => ({
   getCanManagePeerGifts: () => Promise.resolve(true)
 }));
 
-import {createProfileGiftsStore} from '@components/stargifts/profileStore';
+import {ALL_COLLECTIONS_ID, createProfileGiftsStore} from '@components/stargifts/profileStore';
+import rootScope from '@lib/rootScope';
 import {attachReorder, moveInRun, ReorderBarContent, SelectionPlate} from '@components/reorderMode';
 import Modes from '@config/modes';
 
@@ -46,25 +47,27 @@ const collection = (id: number): StarGiftCollection => ({
   hash: 0
 } as StarGiftCollection);
 
-function makeStore() {
+function makeStore(initialFilters?: Parameters<typeof createProfileGiftsStore>[0]['initialFilters']) {
   let dispose: VoidFunction;
   const onSaveFailed = vi.fn();
   const [store, actions] = createRoot((_dispose) => {
     dispose = _dispose;
-    return createProfileGiftsStore({peerId: PEER_ID, onSaveFailed});
+    return createProfileGiftsStore({peerId: PEER_ID, onSaveFailed, initialFilters});
   });
 
   return {store, actions, onSaveFailed, dispose};
 }
 
 /** Each call of `fn` from now on, answered by the test, in the order they were made */
-function answerByHand(fn: typeof mocks.reorderCollections | typeof mocks.toggleChatGiftNotifications) {
+function answerByHand(fn: typeof mocks.reorderCollections | typeof mocks.toggleChatGiftNotifications | typeof mocks.getProfileGifts) {
   const calls: {resolve: (value: unknown) => void, reject: (err: unknown) => void}[] = [];
   fn.mockImplementation(() => new Promise((resolve, reject) => calls.push({resolve, reject})));
   return calls;
 }
 
 const flush = () => new Promise((resolve) => setTimeout(resolve));
+// * what the store does on this event of rootScope's
+const listenerOf = (name: string) => vi.mocked(rootScope.addEventListener).mock.calls.find(([type]) => type === name)[1] as (event: unknown) => void;
 
 afterEach(() => {
   vi.clearAllMocks();
@@ -291,4 +294,172 @@ test('the ids of a run, with the dragged one moved', () => {
 
   expect(moveInRun(items, 0, 2, 'value')).toEqual([2, 3, 1, 4]);
   expect(moveInRun(items, 3, 0, 'value')).toEqual([4, 1, 2, 3]);
+});
+
+test('a page that failed is asked for again by the next scroll', async() => {
+  mocks.getProfileGifts.mockRejectedValueOnce({type: 'FLOOD_WAIT_120'});
+  mocks.getProfileGifts.mockResolvedValue({next: '', gifts: [], count: 0, collections: []});
+  const {store, actions, dispose} = makeStore();
+
+  await actions.loadNext().catch(() => {});
+  expect(store.loading).toBe(false);
+
+  await actions.loadNext();
+  expect(mocks.getProfileGifts).toHaveBeenCalledTimes(2);
+  dispose();
+});
+
+const gift = (slug: string) => ({type: 'stargift', raw: {_: 'starGiftUnique', slug}} as any);
+const slugs = (items: {raw: unknown}[]) => items.map((item) => (item.raw as any).slug);
+
+/** All loaded, collection 5 among its collections; then collection 5 opened and left for All before its first page came */
+async function leaveCollectionBeforeItsFirstPage() {
+  const pages = answerByHand(mocks.getProfileGifts);
+  const {store, actions, dispose} = makeStore();
+
+  const all = actions.loadNext();
+  pages[0].resolve({next: '', gifts: [gift('mine')], count: 1, collections: [collection(5)]});
+  await all;
+
+  actions.setFilters({chosenCollection: 5}); // * not loaded yet: asked for
+  actions.setFilters({chosenCollection: ALL_COLLECTIONS_ID}); // * back to All, from what was loaded
+  return {pages, store, actions, dispose};
+}
+
+test('a collection\'s page still on its way does not land in the collection switched back to', async() => {
+  const {pages, store, dispose} = await leaveCollectionBeforeItsFirstPage();
+  pages[1].resolve({next: '', gifts: [gift('collection')], count: 1});
+  await flush();
+
+  expect(slugs(store.items)).toEqual(['mine']);
+  dispose();
+});
+
+test('a refresh of the list that failed is replaced, not added to, by the page asked for again', async() => {
+  const pages = answerByHand(mocks.getProfileGifts);
+  const {store, actions, dispose} = makeStore();
+  const first = actions.loadNext();
+  pages[0].resolve({next: 'more', gifts: [gift('old')], count: 2, collections: []});
+  await first;
+  await flush();
+
+  const onListUpdate = listenerOf('star_gift_list_update');
+  vi.useFakeTimers();
+  try {
+    onListUpdate({peerId: PEER_ID}); // * a gift came: the list is asked for anew
+    await vi.advanceTimersByTimeAsync(500);
+    pages[1].reject({type: 'FLOOD_WAIT_120'});
+    await vi.advanceTimersByTimeAsync(0);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  const next = actions.loadNext(); // * the next scroll
+  pages[2].resolve({next: '', gifts: [gift('new'), gift('old')], count: 2});
+  await next;
+
+  expect(slugs(store.items)).toEqual(['new', 'old']);
+  dispose();
+});
+
+test('a collection left before its first page came is asked for again when opened again', async() => {
+  const {pages, store, actions, dispose} = await leaveCollectionBeforeItsFirstPage();
+  actions.setFilters({chosenCollection: 5}); // * its first page still not here
+  pages[pages.length - 1].resolve({next: '', gifts: [gift('collection')], count: 1});
+  await flush();
+
+  expect(slugs(store.items)).toEqual(['collection']);
+  dispose();
+});
+
+test('a collection left while its next page comes keeps the pages it had, and goes on from them', async() => {
+  const pages = answerByHand(mocks.getProfileGifts);
+  const {store, actions, dispose} = makeStore();
+  const first = actions.loadNext();
+  pages[0].resolve({next: 'more', gifts: [gift('first')], count: 2, collections: [collection(5)]});
+  await first;
+
+  actions.loadNext(); // * a scroll: the next page on its way
+  actions.setFilters({chosenCollection: 5});
+  actions.setFilters({chosenCollection: ALL_COLLECTIONS_ID});
+  expect(slugs(store.items)).toEqual(['first']);
+  const requests = mocks.getProfileGifts.mock.calls.length;
+
+  const next = actions.loadNext();
+  expect(mocks.getProfileGifts).toHaveBeenCalledTimes(requests + 1);
+  expect(mocks.getProfileGifts.mock.lastCall[0]).toMatchObject({offset: 'more', collectionId: undefined});
+  pages[pages.length - 1].resolve({next: '', gifts: [gift('second')], count: 2});
+  await next;
+
+  expect(slugs(store.items)).toEqual(['first', 'second']);
+  dispose();
+});
+
+describe('a gift pinned or unpinned', () => {
+  const savedGift = (savedId: string, date: number, pinned = false) => ({
+    type: 'stargift',
+    raw: {_: 'starGift', pFlags: {}},
+    input: {_: 'inputSavedStarGiftChat', peer: {_: 'inputPeerChannel', channel_id: PEER_ID.toChatId(), access_hash: '1'}, saved_id: savedId},
+    saved: {pFlags: pinned ? {pinned_to_top: true} : {}, date}
+  });
+  const savedIds = (items: {input?: unknown}[]) => items.map((item) => (item.input as {saved_id: string}).saved_id);
+  // * the list as the server gave it, sorted as asked; `next`: a page after it
+  const listOf = async(sort: 'value' | 'date', gifts: ReturnType<typeof savedGift>[], next = '') => {
+    mocks.getProfileGifts.mockResolvedValue({next, count: gifts.length, collections: [], gifts});
+    const made = makeStore({sort});
+    await made.actions.loadNext();
+    return made;
+  };
+  // * the gifts pinned now, by their ids
+  const pin = (store: {items: {input?: unknown}[]}, ...ids: string[]) => listenerOf('pinned_stargifts')({
+    peerId: PEER_ID,
+    gifts: ids.map((id) => store.items.find((item) => (item.input as {saved_id: string}).saved_id === id).input)
+  });
+
+  test('in a list sorted by value leaves the others in that order, not by date', async() => {
+    const {store, dispose} = await listOf('value', [savedGift('p', 9, true), savedGift('x', 1), savedGift('y', 5), savedGift('z', 3)]);
+
+    pin(store, 'p', 'z');
+
+    expect(savedIds(store.items)).toEqual(['p', 'z', 'x', 'y']);
+    dispose();
+  });
+
+  // * as tdesktop's markUnpinned: down past the pinned ones and the gifts newer than it, to the first that is not; the
+  // * others staying as they are
+  test('unpinned, goes down past the gifts newer than it, the others staying in their order', async() => {
+    const {store, dispose} = await listOf('value', [savedGift('p', 2, true), savedGift('x', 4), savedGift('y', 5), savedGift('z', 1)]);
+
+    pin(store);
+
+    expect(savedIds(store.items)).toEqual(['x', 'y', 'p', 'z']);
+    dispose();
+  });
+
+  test('unpinned, older than every gift loaded of a list that has more, is at the end of what is loaded', async() => {
+    const {store, dispose} = await listOf('value', [savedGift('p', 1, true), savedGift('x', 3), savedGift('y', 5)], 'more');
+
+    pin(store);
+
+    expect(savedIds(store.items)).toEqual(['x', 'y', 'p']);
+    dispose();
+  });
+
+  test('unpinned with another, goes past it too when it is newer', async() => {
+    const {store, dispose} = await listOf('date', [savedGift('a', 20, true), savedGift('b', 10, true), savedGift('c', 30)]);
+
+    pin(store);
+
+    expect(savedIds(store.items)).toEqual(['c', 'a', 'b']);
+    dispose();
+  });
+
+  test('unpinned, older than every gift of a list loaded whole, goes last', async() => {
+    const {store, dispose} = await listOf('date', [savedGift('p', 1, true), savedGift('y', 5), savedGift('x', 3)]);
+
+    pin(store);
+
+    expect(savedIds(store.items)).toEqual(['y', 'x', 'p']);
+    dispose();
+  });
 });

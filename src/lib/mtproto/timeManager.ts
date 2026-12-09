@@ -7,7 +7,7 @@
 
 import {nextRandomUint} from '@helpers/random';
 import ulongFromInts from '@helpers/long/ulongFromInts';
-import tsNow from '@helpers/tsNow';
+import {serverNow} from '@helpers/tsNow';
 
 /*
 let lol: any = {};
@@ -57,7 +57,14 @@ export class TimeManager {
    * Now by the server's clock, in seconds
    */
   public getServerTime() {
-    return tsNow(true) + this.timeOffset;
+    return serverNow(this.timeOffset);
+  }
+
+  /**
+   * A time of this device's clock - a message's date, as the managers keep it - by the server's clock
+   */
+  public toServerTime(time: number) {
+    return time + this.timeOffset;
   }
 
   public generateId(): string {
@@ -94,6 +101,8 @@ export class TimeManager {
 
     if(this.timeOffset !== newTimeOffset) {
       this.timeOffset = newTimeOffset;
+      // * kept for the next run, which has nothing else to go by until the server corrects it
+      this.onTimeOffsetChange?.(newTimeOffset);
     }
 
     // console.log('[TimeManager]: Apply server time', serverTime, localTime, newTimeOffset, changed);

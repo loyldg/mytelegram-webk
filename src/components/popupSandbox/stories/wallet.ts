@@ -26,7 +26,13 @@ import type {PopupStoryContext} from '../context';
 import type {Message, WalletTransaction} from '@layer';
 import type {WalletPendingTransfer} from '@components/wallet/store';
 import type {WalletTransactionLive} from '@components/wallet/transactionPopup';
+import type {ShowWalletPopupOptions} from '@components/wallet';
+import type {WalletProfileCardOptions} from '@components/wallet/profileCardPopup';
 import {createSignal} from 'solid-js';
+import Button from '@components/button';
+import Modes from '@config/modes';
+import rootScope from '@lib/rootScope';
+import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
 
 /** Lays `values` over `target`'s own properties; the returned call puts back what was there. */
 function overlay<T extends object>(target: T, values: Partial<T>) {
@@ -36,6 +42,17 @@ function overlay<T extends object>(target: T, values: Partial<T>) {
     if(descriptor) Object.defineProperty(target, key, descriptor);
     else delete target[key as keyof T];
   });
+}
+
+/** the window opened on a send, on a device that can sign: nothing is asked before the amount */
+async function openSignableSend(options: ShowWalletPopupOptions) {
+  const [{default: showWalletPopup}, {default: WalletSession}] = await Promise.all([
+    import('@components/wallet'),
+    import('@lib/wallet/walletSession')
+  ]);
+  const restore = overlay(WalletSession.get(), {getDeviceMode: async() => 'full' as const});
+  showWalletPopup(options);
+  return restore;
 }
 
 /**
@@ -109,6 +126,22 @@ async function overlayFeePreview(fee?: string) {
   });
 }
 
+/**
+ * A send to the sandbox's user, open once `settled` says what the story shows is there: the window shows the amount
+ * first, and what is asked over it comes after a few steps of its own (`preload`: the code those load, loaded first)
+ */
+async function openWalletSendToUser(ctx: PopupStoryContext, settled: () => boolean, preload?: () => Promise<unknown>) {
+  const [{default: showWalletPopup}] = await Promise.all([import('@components/wallet'), preload?.()]);
+  await showWalletPopup({send: {userId: ctx.peer('private').toUserId()}});
+  for(let attempt = 0; attempt < 400 && !settled(); ++attempt) await pause(50);
+}
+
+/** The wallet window on its main screen */
+async function openWalletWindow() {
+  const {default: showWalletPopup} = await import('@components/wallet');
+  showWalletPopup();
+}
+
 /** The recipient picker with `query` typed into its search, once the picker is there */
 async function showWalletRecipientQuery(query: string) {
   const {default: showWalletPopup} = await import('@components/wallet');
@@ -137,7 +170,71 @@ async function showWalletAmount(ctx: PopupStoryContext, options: {address?: bool
   }});
 }
 
+/**
+ * A profile's public balance card, flying out of a stand-in for the profile's Balance pill; a click on the stand-in
+ * opens it again. Without a card, one's own: the wallet's status, as the profile reads it
+ */
+async function openWalletProfileCard(peerId: PeerId, card?: WalletProfileCardOptions['card'], canSend?: boolean) {
+  const managers = bindManagersToSession(rootScope.managers);
+  const [{default: showWalletProfileCard}, {formatGramsBalance}] = await Promise.all([
+    import('@components/wallet/profileCardPopup'),
+    import('@components/wallet/format')
+  ]);
+  card ??= (await managers.appWalletManager.getStatus()).state;
+  const source = Button('btn-primary btn-color-primary', {asDiv: !Modes.a11y});
+  source.dataset.walletProfileCardSource = '';
+  // * its label lifts out of it as the card comes out, as the pill's does
+  const label = document.createElement('span');
+  label.dataset.walletProfileCardLabel = '';
+  // * a transform moves no inline box
+  label.style.display = 'inline-block';
+  label.textContent = formatGramsBalance(card.balance);
+  source.append(label);
+  // * by the window's right edge in either direction and narrow: the sandbox's panel stands at its left in both, a third
+  // * of the window and at least 224 px wide, and a pill under it would not be there to fly from
+  Object.assign(source.style, {position: 'fixed', right: '16px', top: '160px', width: '120px', overflow: 'hidden'});
+  document.body.append(source);
+  let popup: ReturnType<typeof showWalletProfileCard>;
+  const open = () => popup = showWalletProfileCard({source, peerId, card, managers, label, canSend});
+  source.addEventListener('click', open);
+  if(Modes.a11y) source.focus();
+  open();
+  return () => {
+    popup?.close();
+    source.removeEventListener('click', open);
+    source.remove();
+  };
+}
+
 defineStories('Wallet', [
+  {
+    id: 'wallet/profileCard',
+    fixtureOnly: true,
+    title: 'Wallet: balance card from a profile',
+    managers: walletSandboxManagers(),
+    open: (ctx) => openWalletProfileCard(ctx.peer('private'), {balance: '1720580000000', address: walletSandboxOtherAddress})
+  },
+  {
+    id: 'wallet/profileCardEmpty',
+    fixtureOnly: true,
+    title: 'Wallet: balance card from a profile, no Grams',
+    managers: walletSandboxManagers(),
+    open: (ctx) => openWalletProfileCard(ctx.peer('private'), {balance: '0', address: walletSandboxOtherAddress})
+  },
+  {
+    id: 'wallet/profileCardNoWallet',
+    fixtureOnly: true,
+    title: 'Wallet: balance card from a profile, the viewer without a wallet',
+    managers: walletSandboxManagers(),
+    open: (ctx) => openWalletProfileCard(ctx.peer('private'), {balance: '1720580000000', address: walletSandboxOtherAddress}, false)
+  },
+  {
+    id: 'wallet/profileCardSelf',
+    fixtureOnly: true,
+    title: 'Wallet: balance card from one\'s own profile',
+    managers: walletSandboxManagers(),
+    open: (ctx) => openWalletProfileCard(ctx.peer('self'))
+  },
   {
     // * not a popup: transfer cards the way a chat shows them, two of them settling a moment after opening
     id: 'wallet/chatCards',
@@ -247,10 +344,7 @@ defineStories('Wallet', [
     fixtureOnly: true,
     title: 'Wallet',
     managers: walletSandboxManagers(),
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
   },
   // * no Two-Step Verification while the wallet holds something: the notice over the history (tdesktop); with no
   // * history it shows for the balance alone. `window.walletSandboxPassword = true` and a focus of the window turn
@@ -265,10 +359,9 @@ defineStories('Wallet', [
         getState: () => ({_: 'account.password', pFlags: {has_password: (window as any).walletSandboxPassword || undefined}, hint: ''})
       }
     }),
-    open: async() => {
+    open: () => {
       (window as any).walletSandboxPassword = false;
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
+      return openWalletWindow();
     }
   })),
   {
@@ -285,20 +378,14 @@ defineStories('Wallet', [
         }
       };
     },
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
   },
   {
     id: 'wallet/empty',
     fixtureOnly: true,
     title: 'Wallet: no transfers yet',
     managers: walletSandboxManagers({balance: '0', empty: true}),
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
   },
   {
     // * no transfer, but collectibles: the history's tab stays empty, no "what the wallet is" rows (Android)
@@ -306,10 +393,7 @@ defineStories('Wallet', [
     fixtureOnly: true,
     title: 'Wallet: no transfers, some collectibles',
     managers: walletSandboxManagers({empty: true, nfts: true}),
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
   },
   {
     // * the provider's stream says a transfer came in, finalized, before the server lists it: it shows at once, and
@@ -364,7 +448,11 @@ defineStories('Wallet', [
           setTimeout(() => {
             this.readyState = 1;
             this.onopen?.();
-            setTimeout(() => this.onmessage?.({data: frame}), 1500);
+            // * the transfer comes a while after the window shows, whenever the stream started (the window waits for
+            // * the wallet's status, the stream may not): what the story shows does not race its own clock
+            const send = () => setTimeout(() => this.readyState === 1 && this.onmessage?.({data: frame}), 1500);
+            const waitShown = () => document.querySelector('.popup.active') ? send() : setTimeout(waitShown, 50);
+            waitShown();
           }, 100);
         }
 
@@ -391,10 +479,43 @@ defineStories('Wallet', [
         getTransactions: () => pause(4000).then(() => managers.appWalletManager.getTransactions())
       }};
     },
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
+  },
+  {
+    // * the first page is a single transfer, shorter than the rows that stood in for it: it fades in and the window
+    // * eases to its height
+    id: 'wallet/history/loadingShort',
+    fixtureOnly: true,
+    title: 'Wallet: a short history loading',
+    managers: (ctx: PopupStoryContext) => {
+      const managers = walletSandboxManagers()(ctx);
+      return {...managers, appWalletManager: {
+        ...managers.appWalletManager,
+        getTransactions: () => pause(2000).then(() => {
+          const page = managers.appWalletManager.getTransactions();
+          return {...page, transactions: page.transactions.slice(0, 1)};
+        })
+      }};
+    },
+    open: openWalletWindow
+  },
+  {
+    // * a wallet never seen on this device: nothing to show before the server answers. The window waits for the
+    // * answer a moment, then shows its spinner, and eases to the wallet's height once it comes
+    id: 'wallet/status/loading',
+    fixtureOnly: true,
+    title: 'Wallet: the first status loading',
+    managers: (ctx: PopupStoryContext) => {
+      const managers = walletSandboxManagers()(ctx);
+      const unknown = {presence: 'unknown', date: 0};
+      return {...managers, appWalletManager: {
+        ...managers.appWalletManager,
+        getCachedStatus: () => unknown,
+        getRememberedStatus: () => unknown,
+        getStatus: () => pause(2500).then(() => managers.appWalletManager.getStatus())
+      }};
+    },
+    open: openWalletWindow
   },
   {
     // * every page holds one transfer worth listing and 49 below the minimum: the few rows do not fill the window,
@@ -437,10 +558,9 @@ defineStories('Wallet', [
         }
       }};
     },
-    open: async() => {
+    open: () => {
       (window as any).walletSandboxDustPages = 0;
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
+      return openWalletWindow();
     }
   },
   // * the window opened again: the history and collectibles the last one showed are there at once, the server's
@@ -504,30 +624,21 @@ defineStories('Wallet', [
         })
       }};
     },
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
   })),
   {
     id: 'wallet/provisioning',
     fixtureOnly: true,
     title: 'Wallet: being set up',
     managers: walletSandboxManagers({presence: 'provisioning'}),
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
   },
   {
     id: 'wallet/readOnly',
     fixtureOnly: true,
     title: 'Wallet: view-only device',
     managers: walletSandboxManagers({flags: {}}),
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
   },
   ...(['receive', 'keys', 'restore', 'currency', 'phrase'] as const).map((screen) => ({
     id: `wallet/${screen}`,
@@ -600,16 +711,7 @@ defineStories('Wallet', [
     fixtureOnly: true,
     title: 'Wallet: send to a user',
     managers: walletSandboxManagers(),
-    open: async(ctx) => {
-      const [{default: showWalletPopup}, {default: WalletSession}] = await Promise.all([
-        import('@components/wallet'),
-        import('@lib/wallet/walletSession')
-      ]);
-      // * a device that can sign: nothing is asked before the amount
-      const restore = overlay(WalletSession.get(), {getDeviceMode: async() => 'full' as const});
-      showWalletPopup({send: {userId: ctx.peer('private').toUserId()}});
-      return restore;
-    }
+    open: (ctx) => openSignableSend({send: {userId: ctx.peer('private').toUserId()}})
   },
   {
     // * the same on a device that only views the wallet: Telegram's backup is restored first, the password asked for
@@ -624,10 +726,12 @@ defineStories('Wallet', [
         passwordManager: {getState: () => ({_: 'account.password', pFlags: {has_password: true}, hint: ''})}
       };
     },
-    open: async(ctx) => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup({send: {userId: ctx.peer('private').toUserId()}});
-    }
+    // * the password asked over the amount
+    open: (ctx) => openWalletSendToUser(
+      ctx,
+      () => document.querySelectorAll('.popup.active').length > 1,
+      () => import('@components/popups/password')
+    )
   },
   {
     // * and with no backup to restore from: the phrase is typed first, over the amount
@@ -635,11 +739,34 @@ defineStories('Wallet', [
     fixtureOnly: true,
     title: 'Wallet: send to a user, the phrase typed first',
     managers: walletSandboxManagers({flags: {}}),
-    open: async(ctx) => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup({send: {userId: ctx.peer('private').toUserId()}});
-    }
+    // * the phrase's screen over the amount
+    open: (ctx) => openWalletSendToUser(
+      ctx,
+      () => !!document.querySelector('.popup.active [data-screen="restore"]:not([hidden])'),
+      () => import('@components/wallet/screens/restore')
+    )
   },
+  // * a send link with its amount (t.me/sendgrams), the window open on that amount: to a Telegram user its Send pays,
+  // * to an address it leads to the confirmation
+  ...([
+    ['', 'a send link to a user', '@sandbox_friend'],
+    ['/address', 'a send link to an address', walletSandboxOtherAddress]
+  ] as const).map(([suffix, title, to]) => ({
+    id: `wallet/sendLink${suffix}`,
+    fixtureOnly: true,
+    title: `Wallet: ${title}`,
+    managers: (ctx: PopupStoryContext) => {
+      const managers = walletSandboxManagers()(ctx);
+      return {
+        ...managers,
+        appUsersManager: {
+          ...managers.appUsersManager,
+          resolveUserByUsername: () => ({_: 'user', id: ctx.peer('private').toUserId(), pFlags: {}})
+        }
+      };
+    },
+    open: () => openSignableSend({send: {to, amount: '2.5'}})
+  })),
   {
     id: 'wallet/howItWorks',
     fixtureOnly: true,
@@ -1176,10 +1303,7 @@ defineStories('Wallet', [
     fixtureOnly: true,
     title: 'Wallet with collectibles',
     managers: walletSandboxManagers({nfts: true}),
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
   },
   {
     // * the first page of collectibles fails: the list is asked again a few seconds later, not given up on
@@ -1195,10 +1319,7 @@ defineStories('Wallet', [
         getNfts: () => failed ? getNfts() : (failed = true, Promise.reject({type: 'NETWORK_BAD_RESPONSE'}))
       }};
     },
-    open: async() => {
-      const {default: showWalletPopup} = await import('@components/wallet');
-      showWalletPopup();
-    }
+    open: openWalletWindow
   },
   {
     id: 'wallet/collectible',

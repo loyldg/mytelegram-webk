@@ -174,6 +174,8 @@ export default function ButtonMenuToggle({
       const _tempId = ++tempId;
       await onOpenBefore?.(e);
       if(_tempId !== tempId) return;
+      // * also for the menu still closing, which is shown again as it stands
+      if(canOpen && !canOpen()) return;
       if(closeTimeout) {
         clearCloseTimeout();
         if(element?.isConnected) {
@@ -239,6 +241,7 @@ export default function ButtonMenuToggle({
       await doubleRaf();
       if(_tempId !== tempId) {
         _element.remove();
+        return;
       }
 
       if(canOpen && !canOpen()) {

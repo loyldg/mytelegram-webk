@@ -22,6 +22,7 @@ import App from '@config/app';
 import apiManagerProxy from '@lib/apiManagerProxy';
 import appNavigationController from '@components/appNavigationController';
 import Modes from '@config/modes';
+import {getMiddleware} from '@helpers/middleware';
 
 export type PushSubscriptionNotifyType = 'init' | 'subscribe' | 'unsubscribe';
 export type PushSubscriptionNotifyEvent = `push_${PushSubscriptionNotifyType}`;
@@ -40,6 +41,7 @@ export class WebPushApiManager extends EventListenerBase<{
   private localNotificationsAvailable = true;
   private settings: NotificationSettings & {baseUrl?: string} = {} as any;
   private isAliveTO: any;
+  private isAliveMiddlewareHelper = getMiddleware();
   private isFirefox = navigator.userAgent.toLowerCase().indexOf('firefox') > -1;
   private userVisibleOnly = this.isFirefox ? false : true;
   private log = logger('PUSH-API');
@@ -144,6 +146,12 @@ export class WebPushApiManager extends EventListenerBase<{
       return;
     }
 
+    // * one ping at a time: a newer one (a settings change, the start's two) takes the place of one still on its way,
+    // * which would otherwise go on as a loop of its own
+    clearTimeout(this.isAliveTO);
+    this.isAliveMiddlewareHelper.clean();
+    const middleware = this.isAliveMiddlewareHelper.get();
+
     this.settings.baseUrl = (location.href || '').replace(/#.*$/, '');
 
     const lang: ServicePushPingTaskPayload['lang'] = {} as any;
@@ -161,26 +169,35 @@ export class WebPushApiManager extends EventListenerBase<{
       );
     }
 
-    const accounts: ServicePushPingTaskPayload['accounts'] = {};
-    const [signedInAccounts, keysIdsBase64] = await Promise.all([
+    // * both reads are waited for: a slow one is not asked again while it is out, and a failed one costs this ping only
+    const [signedInAccounts, keysIdsBase64] = await Promise.allSettled([
       AccountController.getAccounts(),
       apiManagerProxy.pushSingleManager.getKeysIdsBase64()
     ]);
-    signedInAccounts.forEach(([accountNumber, accountData]) => {
-      accounts[accountNumber] = accountData.userId;
-    });
+    if(!middleware()) {
+      return;
+    }
 
-    const payload: ServicePushPingTaskPayload = {
-      localNotifications: this.localNotificationsAvailable,
-      lang: lang,
-      settings: this.settings,
-      accounts,
-      keysIdsBase64
-    };
+    if(signedInAccounts.status === 'fulfilled' && keysIdsBase64.status === 'fulfilled') {
+      const accounts: ServicePushPingTaskPayload['accounts'] = {};
+      signedInAccounts.value.forEach(([accountNumber, accountData]) => {
+        accounts[accountNumber] = accountData.userId;
+      });
 
-    this.serviceMessagePort.invokeVoid('pushPing', payload);
+      const payload: ServicePushPingTaskPayload = {
+        localNotifications: this.localNotificationsAvailable,
+        lang: lang,
+        settings: this.settings,
+        accounts,
+        keysIdsBase64: keysIdsBase64.value
+      };
 
-    this.isAliveTO = setTimeout(this.isAliveNotify, PING_PUSH_INTERVAL);
+      this.serviceMessagePort.invokeVoid('pushPing', payload);
+    }
+
+    if(middleware()) {
+      this.isAliveTO = setTimeout(this.isAliveNotify, PING_PUSH_INTERVAL);
+    }
   }
 
   public setSettings(newSettings: WebPushApiManager['settings']) {

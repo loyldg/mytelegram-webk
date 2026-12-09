@@ -4,6 +4,7 @@ import type {Schema} from '@tiptap/pm/model';
 import type {MessageEntity} from '@layer';
 import combineSameEntities from '@lib/richTextProcessor/combineSameEntities';
 import sortEntities from '@lib/richTextProcessor/sortEntities';
+import {SINGLE_EMOJI_REG_EXP} from '@lib/richTextProcessor';
 import {
   CHAT_TABLE_TITLE_NODE_NAME,
   CHAT_TABLE_WRAPPER_NODE_NAME
@@ -11,6 +12,7 @@ import {
 import {listItemMarkers} from '@components/chat/inputEditor/orderedList';
 import {getEffectiveCodeBlockLanguage} from '@components/chat/inputEditor/codeLanguage';
 import {PLAIN_MESSAGE_MARK_NAMES, PLAIN_MESSAGE_NODE_NAMES} from '@components/chat/inputEditor/plainSchema';
+import type {TiptapMark} from '@components/chat/inputEditor/types';
 
 type ProseMirrorNode = Editor['state']['doc'];
 type ProseMirrorMark = ProseMirrorNode['marks'][number];
@@ -91,10 +93,21 @@ function entityEnd(entity: MessageEntity) {
   return entity.offset + entity.length;
 }
 
-function isStructuralBlockquote(text: string, entity: MessageEntity.messageEntityBlockquote) {
+function isStructuralBlockquote(
+  text: string,
+  entity: MessageEntity.messageEntityBlockquote,
+  preformatted: MessageEntity.messageEntityPre[]
+) {
   const end = entityEnd(entity);
-  return (entity.offset === 0 || text[entity.offset - 1] === '\n') &&
-    (end === text.length || text[end] === '\n');
+  // * whole lines: up to a line break, or taking in the last line break of a code block of its own, which ends the
+  // * quote's line - unless code runs on past the quote's end
+  return (entity.offset === 0 || text[entity.offset - 1] === '\n') && (
+    end === text.length ||
+    text[end] === '\n' ||
+    text[end - 1] === '\n' &&
+      preformatted.some((pre) => entityEnd(pre) === end && pre.offset >= entity.offset) &&
+      !preformatted.some((pre) => pre.offset < end && entityEnd(pre) > end)
+  );
 }
 
 function isBlockEntity(entity: MessageEntity, blockEntities: Set<MessageEntity>) {
@@ -110,7 +123,7 @@ function normalizeEntities(text: string, entities: MessageEntity[] = []) {
   ));
 }
 
-function entityToMark(entity: MessageEntity): JSONContent['marks'][number] | undefined {
+function entityToMark(entity: MessageEntity): TiptapMark | undefined {
   switch(entity._) {
     case 'messageEntityBold':
       return {type: 'bold'};
@@ -200,9 +213,11 @@ function inlineContent(
   let offset = start;
   while(offset < end) {
     const customEmoji = customEmojiByOffset.get(offset);
-    if(customEmoji && entityEnd(customEmoji) <= end) {
-      const emojiEnd = entityEnd(customEmoji);
-      const emoji = text.slice(offset, emojiEnd);
+    const emojiEnd = customEmoji && entityEnd(customEmoji);
+    const emoji = customEmoji && emojiEnd <= end && text.slice(offset, emojiEnd);
+    // * the field draws a custom emoji as its picture alone: over anything but one emoji it is not one (nor is it to
+    // * the server), and what it covers stays text, in sight
+    if(emoji && SINGLE_EMOJI_REG_EXP.test(emoji)) {
       content.push({
         type: 'customEmoji',
         attrs: {
@@ -480,12 +495,12 @@ export function telegramTextToTiptapInlineContent(text: string, sourceEntities: 
 export function telegramTextToTiptap(text: string, sourceEntities: MessageEntity[] = []): JSONContent {
   const entities = normalizeEntities(text, sourceEntities);
   const lines = splitLines(text);
-  const blockquotes = entities.filter((entity): entity is MessageEntity.messageEntityBlockquote => (
-    entity._ === 'messageEntityBlockquote' && isStructuralBlockquote(text, entity)
-  ));
   const preformatted = entities.filter((entity): entity is MessageEntity.messageEntityPre => (
     entity._ === 'messageEntityPre'
   )).sort((a, b) => a.offset - b.offset);
+  const blockquotes = entities.filter((entity): entity is MessageEntity.messageEntityBlockquote => (
+    entity._ === 'messageEntityBlockquote' && isStructuralBlockquote(text, entity, preformatted)
+  ));
   const blockEntities = new Set<MessageEntity>([...blockquotes, ...preformatted]);
   const content: JSONContent[] = [];
 
@@ -569,6 +584,29 @@ function markKey(mark: ProseMirrorMark) {
   return `${mark.type.name}:${JSON.stringify(mark.attrs)}`;
 }
 
+/** The block whose text a node's text starts with: blocks with nothing in them give none */
+function firstTextBlock(node: ProseMirrorNode): ProseMirrorNode | undefined {
+  if(node.isTextblock) return node.content.size ? node : undefined;
+  if(node.isLeaf) return node;
+  for(let index = 0; index < node.childCount; ++index) {
+    const block = firstTextBlock(node.child(index));
+    if(block) return block;
+  }
+}
+
+/**
+ * The code block the text of the blocks after `index` starts with, with no line break before it: past a block with
+ * nothing in it only when code joined to that block follows it, since any other block after it has its line break
+ */
+function codeBlockAfter(blocks: Array<{node: ProseMirrorNode}>, index: number): ProseMirrorNode | undefined {
+  for(let next = index + 1; next < blocks.length; ++next) {
+    const block = firstTextBlock(blocks[next].node);
+    if(block) return block.type.name === 'codeBlock' ? block : undefined;
+    const after = blocks[next + 1]?.node;
+    if(!(after?.type.name === 'codeBlock' && after.attrs.joinBefore)) return;
+  }
+}
+
 function firstTextPosition(node: ProseMirrorNode, position: number): number {
   if(node.isTextblock || !node.childCount) return position + 1;
   return firstTextPosition(node.firstChild, position + 1);
@@ -602,6 +640,9 @@ export function tiptapToTelegram(
   const points: TextPositionPoint[] = [];
   const segments: TextPositionSegment[] = [];
   const lastEntityByMark = new Map<string, MessageEntity>();
+  // * where a code block's own last newline ended the text, the block last serialized: that line is ended already,
+  // * and so is a quote the code block ends; and that code's language
+  let preNewlineEnd = -1, preNewlineLanguage: string;
 
   const addPoint = (pm: number) => points.push({pm, text: text.length});
   const addMarks = (marks: readonly ProseMirrorMark[], offset: number, length: number) => {
@@ -764,11 +805,17 @@ export function tiptapToTelegram(
       const offset = text.length;
       serializeInline(node, position + 1);
       if(text.length > offset) {
+        const language = getEffectiveCodeBlockLanguage(node.attrs, node.textContent);
+        if(text.endsWith('\n')) {
+          preNewlineEnd = text.length;
+          preNewlineLanguage = language;
+        }
+
         entities.push({
           _: 'messageEntityPre',
           offset,
           length: text.length - offset,
-          language: getEffectiveCodeBlockLanguage(node.attrs, node.textContent)
+          language
         });
       }
       return;
@@ -803,16 +850,22 @@ export function tiptapToTelegram(
     });
     children.forEach((child, index) => {
       const textStart = text.length;
+      preNewlineEnd = -1;
       addPoint(firstTextPosition(child.node, child.position));
       serializeBlock(child.node, child.position, listDepth);
       addPoint(lastTextPosition(child.node, child.position));
       const next = children[index + 1];
-      const hasTrailingPreNewline = child.node.type.name === 'codeBlock' &&
-        text.length > textStart &&
-        text.endsWith('\n');
+      const endsWithPreNewline = text.length > textStart && preNewlineEnd === text.length;
+      // * a quote a code block ends is kept apart from code of the same language right after it all the same:
+      // * touching, their entities would become one across the quote's end (`combineSameEntities`, here and as the
+      // * text is sent)
+      const codeAfter = endsWithPreNewline && child.node.type.name !== 'codeBlock' && codeBlockAfter(children, index);
+      const keepsCodeApart = !!codeAfter &&
+        getEffectiveCodeBlockLanguage(codeAfter.attrs, codeAfter.textContent) === preNewlineLanguage;
+      const hasTrailingPreNewline = endsWithPreNewline && !keepsCodeApart;
       const joinsNext = child.node.type.name === 'codeBlock' && child.node.attrs.joinAfter;
       const joinsPrevious = next?.node.type.name === 'codeBlock' && next.node.attrs.joinBefore;
-      if(next && !hasTrailingPreNewline && !joinsNext && !joinsPrevious) {
+      if(next && (keepsCodeApart || !hasTrailingPreNewline && !joinsNext && !joinsPrevious)) {
         append(
           '\n',
           lastTextPosition(child.node, child.position),

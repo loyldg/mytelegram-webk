@@ -1,7 +1,7 @@
 import type LottiePlayer from '@lib/lottie/lottiePlayer';
 import type {ThumbCache} from '@lib/storages/thumbs';
 import type {MyDocument} from '@appManagers/appDocsManager';
-import IS_WEBP_SUPPORTED from '@environment/webpSupport';
+import IMAGE_MIME_TYPES_SUPPORTED from '@environment/imageMimeTypesSupport';
 import getPathFromBytes, {createSvgFromBytes} from '@helpers/bytes/getPathFromBytes';
 import deferredPromise from '@helpers/cancellablePromise';
 import computeLockColor from '@helpers/computeLockColor';
@@ -24,7 +24,7 @@ import appDownloadManager from '@lib/appDownloadManager';
 import {ReadingManagers} from '@lib/managers';
 import choosePhotoSize from '@appManagers/utils/photos/choosePhotoSize';
 import getStickerEffectThumb from '@appManagers/utils/stickers/getStickerEffectThumb';
-import lottieLoader from '@lib/lottie/lottieLoader';
+import lottieLoader, {getPlayerOwnership} from '@lib/lottie/lottieLoader';
 import rootScope from '@lib/rootScope';
 import webpWorkerController from '@lib/webp/webpWorkerController';
 import {getEmojiToneIndex} from '@vendor/emoji';
@@ -340,7 +340,7 @@ export default async function wrapSticker({doc, div, middleware, loadStickerMidd
           });
         };
 
-        if((IS_WEBP_SUPPORTED || doc.pFlags.stickerThumbConverted || cacheContext.url)/*  && false */) {
+        if((IMAGE_MIME_TYPES_SUPPORTED.has('image/webp') || doc.pFlags.stickerThumbConverted || cacheContext.url)/*  && false */) {
           haveThumbCached = true;
           r();
         } else {
@@ -432,7 +432,8 @@ export default async function wrapSticker({doc, div, middleware, loadStickerMidd
       }
 
       const animation = await lottieLoader.loadAnimationWorker({
-        container: (div as HTMLElement[])[0],
+        // * a renderer's synced player lives as long as `loadStickerMiddleware`, not as the emoji that asked
+        ...getPlayerOwnership((div as HTMLElement[])[0], middleware, loadStickerMiddleware),
         loop,
         autoplay: play,
         animationData: blob,
@@ -442,8 +443,6 @@ export default async function wrapSticker({doc, div, middleware, loadStickerMidd
         needUpscale,
         skipRatio,
         toneIndex,
-        sync: isCustomEmoji,
-        middleware: loadStickerMiddleware ?? middleware,
         group,
         liteModeKey: liteModeKey || undefined,
         textColor: !isCustomEmoji ? readValue(textColor) : undefined,

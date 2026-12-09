@@ -14,7 +14,7 @@ import {IconTsx} from '@components/iconTsx';
 
 import styles from '@components/popups/birthday.module.scss';
 import rootScope from '@lib/rootScope';
-import {doubleRaf} from '@helpers/schedulers';
+import {doubleAppWindowFrame} from '@helpers/appWindow';
 import {toastNew} from '@components/toast';
 import {PeerTitleTsx} from '@components/peerTitleTsx';
 import MediaHeader from '@components/mediaHeader';
@@ -286,7 +286,7 @@ export default async function showBirthdayPopup(props: {
       }
     });
 
-    const doubleRafPromise = doubleRaf();
+    const framesPromise = doubleAppWindowFrame();
 
     return (
       <PopupElement managers={managers} class={styles.popup} show={show()} old>
@@ -299,7 +299,7 @@ export default async function showBirthdayPopup(props: {
               name="UtyanBirthday"
               size={120}
               onReady={(animation) => {
-                doubleRafPromise.then(() => {
+                framesPromise.then(() => {
                   setShow(true);
                   animation.playOrRestart();
                 });
@@ -353,8 +353,8 @@ export default async function showBirthdayPopup(props: {
               langKey="BirthdayPopup.Remove"
               color="secondary"
               callback={async() => {
-                await props.onSave(null);
-                return true;
+                // a refusal (false) keeps the popup and what was typed
+                return props.onSave(null);
               }}
             />
           </Show>
@@ -365,8 +365,8 @@ export default async function showBirthdayPopup(props: {
               props.suggestForPeer ? 'BirthdayPopup.Suggest' : 'Save'}
             callback={async() => {
               if(!day() || !month()) return;
-              await props.onSave({_: 'birthday', day: day(), month: month().value, year: year()});
-              return true;
+              // a refusal (false) keeps the popup and what was typed
+              return props.onSave({_: 'birthday', day: day(), month: month().value, year: year()});
             }}
           />
         </PopupElement.Footer>

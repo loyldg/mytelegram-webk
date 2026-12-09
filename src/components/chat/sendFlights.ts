@@ -61,6 +61,8 @@ import lottieLoader from '@lib/lottie/lottieLoader';
 import type LottiePlayer from '@lib/lottie/lottiePlayer';
 import {getSendingStatusIconState, setSendingStatusIconState, settleSendingStatusIconCopy} from '@components/sendingStatusIcon';
 import {getOutgoingMessageGradientColorAt, OutgoingMessageGradientPlace, readOutgoingMessageGradient} from '@helpers/outgoingMessageGradient';
+import shallowCopy from '@helpers/dom/shallowCopy';
+import {boxAround} from '@helpers/dom/boxGeometry';
 import {
   Axes,
   bubbleShapeStyles,
@@ -86,8 +88,8 @@ import {
   getShapeTracks,
   isVisible,
   layOut,
-  makeBox,
   moveBox,
+  paintShapeGradient,
   Point,
   setShapeRadii,
   ShapeParts,
@@ -178,13 +180,6 @@ type FlightTarget = {
   /** what comes late, where it stands */
   lateIn?: HTMLElement[]
 };
-
-const boxAround = (boxes: Box[]) => makeBox(
-  Math.min(...boxes.map((box) => box.left)),
-  Math.min(...boxes.map((box) => box.top)),
-  Math.max(...boxes.map((box) => box.right)),
-  Math.max(...boxes.map((box) => box.bottom))
-);
 
 // where an element of the list will be once the list has scrolled the rest of the way to its end
 const atEnd = (rect: DOMRect, scrollToEnd: number): Box => ({
@@ -291,27 +286,37 @@ type FieldEmoji = {docId: string, picture: HTMLCanvasElement, box: Box};
  * drawn on a canvas next to it, which a copy of the field does not take along; nor does a copy of the bubble get
  * its own ones, drawn by a worker.
  */
-function getFieldEmoji(input: HTMLElement): FieldEmoji[] {
+export function getFieldEmoji(input: HTMLElement): FieldEmoji[] {
   const placeholders = Array.from(input.querySelectorAll<HTMLElement>('.custom-emoji-placeholder'));
   const renderer = placeholders.length ? input.previousElementSibling : undefined;
-  const source = renderer?.matches('custom-emoji-renderer-element') && renderer.querySelector('canvas');
-  if(!source?.width || !source.height) {
+  // * a field taller than a band has a canvas a band (`@helpers/dom/nearBands`): an emoji is taken from the one it is on
+  const sources = renderer?.matches('custom-emoji-renderer-element') ?
+    Array.from(renderer.querySelectorAll('canvas')).filter((canvas) => canvas.width && canvas.height) :
+    [];
+  if(!sources.length) {
     return [];
   }
 
-  const sourceRect = source.getBoundingClientRect();
-  const scaleX = source.width / sourceRect.width;
-  const scaleY = source.height / sourceRect.height;
+  const sourceRects = sources.map((source) => source.getBoundingClientRect());
+  // * the bands are drawn at one scale
+  const scaleX = sources[0].width / sourceRects[0].width;
+  const scaleY = sources[0].height / sourceRects[0].height;
   return placeholders.map((placeholder) => {
     const box = toBox(placeholder.getBoundingClientRect());
     const picture = document.createElement('canvas');
     picture.width = Math.max(1, Math.round(boxWidth(box) * scaleX));
     picture.height = Math.max(1, Math.round(boxHeight(box) * scaleY));
-    picture.getContext('2d').drawImage(
-      source,
-      (box.left - sourceRect.left) * scaleX, (box.top - sourceRect.top) * scaleY, picture.width, picture.height,
-      0, 0, picture.width, picture.height
-    );
+    const context = picture.getContext('2d');
+    // * one on the line between two bands is half on each: what is outside a canvas is left out of what it gives
+    sources.forEach((source, index) => {
+      const sourceRect = sourceRects[index];
+      if(box.top >= sourceRect.bottom || box.bottom <= sourceRect.top) return;
+      context.drawImage(
+        source,
+        (box.left - sourceRect.left) * scaleX, (box.top - sourceRect.top) * scaleY, picture.width, picture.height,
+        0, 0, picture.width, picture.height
+      );
+    });
     return {docId: placeholder.dataset.docId, picture, box};
   });
 }
@@ -452,9 +457,7 @@ function borrow(element: HTMLElement, into: HTMLElement, bubble: HTMLElement, si
   // as big, any other (the big emoji, laid out by their pictures and their line) by a copy of it
   let placeholder: HTMLElement;
   if(element.style.width && element.style.height) {
-    placeholder = document.createElement(element.tagName);
-    placeholder.className = element.className;
-    placeholder.style.cssText = element.style.cssText;
+    placeholder = shallowCopy(element);
     placeholder.style.boxSizing = 'border-box';
     placeholder.style.width = `${size.width}px`;
     placeholder.style.height = `${size.height}px`;
@@ -476,9 +479,7 @@ function borrow(element: HTMLElement, into: HTMLElement, bubble: HTMLElement, si
   }
 
   for(const ancestor of chain) {
-    const shell = document.createElement(ancestor.tagName);
-    shell.className = ancestor.className;
-    shell.style.cssText = ancestor.style.cssText;
+    const shell = shallowCopy(ancestor);
     shell.classList.add(styles.context);
     // under what else the box shows
     holder.insertBefore(shell, holder === into ? into.firstChild : null);
@@ -1365,12 +1366,16 @@ class TextFlight extends SendFlight {
     clipStart.part.append(clipEnd.across);
     this.root.append(background, clipStart.across);
     this.parts = {background, bands, corners, tail, clipStart, clipEnd, bubble, field, panelReply};
+    if(this.gradient) {
+      this.paintGradient(this.end);
+    }
+
     this.followStatus();
     this.followShape();
   }
 
-  // * a bubble of a gradient is (nearly) all of the gradient's colour where it lands: the copy flies in that, and in
-  // * the new one when its place moves (a message sent right after it)
+  // * a bubble of a gradient is of the part of it where it lands: the copy flies in that, and in the new one when its
+  // * place moves (a message sent right after it)
   private paint(end: Box) {
     if(!this.gradient) {
       return;
@@ -1379,7 +1384,17 @@ class TextFlight extends SendFlight {
     this.background.color = getOutgoingMessageGradientColorAt(this.gradient, end);
     if(this.fill) {
       this.fill.style.color = this.background.color;
+      this.paintGradient(end);
     }
+  }
+
+  // * where the pieces end up on the page: where the way ends, moved with the list as far as it went (`end`)
+  private paintGradient(end: Box) {
+    const {origin} = this;
+    paintShapeGradient(this.parts as ShapeParts, this.gradient, this.getPlaces(true), {
+      x: origin.x + end.left - this.end.left,
+      y: origin.y + end.top - this.end.top
+    });
   }
 
   protected followLanding(end: Box) {
@@ -1414,6 +1429,9 @@ class TextFlight extends SendFlight {
       const content = this.target;
       const radii = this.background.radii = getRadii(getComputedStyle(content), content.getBoundingClientRect());
       setShapeRadii(this.parts.corners, radii);
+      if(this.gradient) {
+        this.paintGradient(this.getLanding());
+      }
       this.parts.tail?.across.classList.toggle(styles.hidden, !isVisible(content.querySelector('.bubble-tail')));
       this.animate();
     });

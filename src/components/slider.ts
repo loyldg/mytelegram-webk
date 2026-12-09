@@ -46,6 +46,13 @@ export default class SidebarSlider {
   protected _selectTab: ReturnType<typeof horizontalMenu>;
   protected historyTabIds: (number | SliderSuperTab)[] = []; // * key is any, since right sidebar is ugly nowz
   protected tabsContainer: HTMLElement;
+  // * the back-arrow entries each tab pushed, so removing a tab from the middle drops its own
+  // * (not a `context` of the entry: the entries are logged, and a tab holds what must not be): one for each time it is
+  // * open - a tab opened again over its own page (Settings reused) has two
+  private navigationItemsByTab = new WeakMap<SliderSuperTab, NavigationItem[]>();
+  // * what the slider's own entries carry as their `context`: a popup over the column pushes entries of the column's type
+  // * of its own. A token of nothing, for the entries are logged
+  private readonly navigationContext = Symbol('slider');
   public sidebarEl: HTMLElement;
   protected tabs: Map<any, SliderSuperTab>; // * key is any, since right sidebar is ugly now
   private canHideFirst = false;
@@ -110,6 +117,7 @@ export default class SidebarSlider {
   protected pushNavigationItem(tab: SliderSuperTab) {
     const navigationItem: NavigationItem = {
       type: this.navigationType,
+      context: this.navigationContext,
       onPop: (canAnimate) => {
         if(tab.isConfirmationNeededOnClose) {
           const result = tab.isConfirmationNeededOnClose();
@@ -131,6 +139,12 @@ export default class SidebarSlider {
       }
     };
 
+    if(tab) {
+      // * the ones the navigation let go of since (Back took them) are not the tab's to remove any more
+      const items = (this.navigationItemsByTab.get(tab) ?? []).filter((item) => !item.removed);
+      items.push(navigationItem);
+      this.navigationItemsByTab.set(tab, items);
+    }
     // if(!this.canHideFirst || this.historyTabIds.length) {
     appNavigationController.pushItem(navigationItem);
     this.onTabsCountChange?.();
@@ -146,7 +160,7 @@ export default class SidebarSlider {
       return false;
     }
 
-    const tab: SliderSuperTab = id instanceof SliderSuperTab ? id : this.tabs.get(id);
+    const tab = this.getTabById(id);
     this.onOpenTab && await this.onOpenTab();
 
     if(tab) {
@@ -154,8 +168,9 @@ export default class SidebarSlider {
       tab.onOpen?.();
 
       setTimeout(() => {
+        // * left before the transition ended: what finishes the opening would act on a tab that is gone
         // @ts-ignore
-        tab.onOpenAfterTimeout?.();
+        this.historyTabIds.includes(id) && tab.onOpenAfterTimeout?.();
         tab.shown.resolve();
       }, TRANSITION_TIME);
     }
@@ -167,8 +182,47 @@ export default class SidebarSlider {
     return true;
   }
 
+  /**
+   * Closes a tab once what it waited for is done, unless it is closed by then (left while the request was on its way):
+   * closing a closed tab again would take another tab's place in the navigation and run its cleanup twice
+   */
+  public closeTabIfOpen(tab: SliderSuperTab) {
+    if(this.historyTabIds.includes(tab)) {
+      tab.close();
+    }
+  }
+
+  /** The tab of an id of the history, or the tab itself */
+  private getTabById(id: number | SliderSuperTab): SliderSuperTab {
+    return id instanceof SliderSuperTab ? id : this.tabs.get(id);
+  }
+
+  /**
+   * Takes the tab's own entry out of the navigation (its latest one still there), not the last one of the column's
+   * type: a popup over the column may have put one of its own above it (the next page of Send Gift, of the email
+   * setup). Whether there was one left; undefined for a tab that pushed none
+   */
+  private removeOwnNavigationItem(tab: SliderSuperTab) {
+    const items = tab && this.navigationItemsByTab.get(tab);
+    if(!items) {
+      return;
+    }
+
+    // * the ones Back took already are passed over, and forgotten
+    let item: NavigationItem;
+    while((item = items.pop())) {
+      if(!item.removed) {
+        appNavigationController.removeItem(item);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   public removeTabFromHistory(id: number | SliderSuperTab) {
     indexOfAndSplice(this.historyTabIds, id);
+    // * closed by the app, not by Back: its own entry leaves the navigation with it
     this.onCloseTab(id, undefined);
   }
 
@@ -176,8 +230,7 @@ export default class SidebarSlider {
     const hasTabs = this.hasTabsInNavigation();
     for(let i = this.historyTabIds.length - 1; i >= 0; --i) {
       const tabId = this.historyTabIds[i];
-      const tab = tabId instanceof SliderSuperTab ? tabId : this.tabs.get(tabId);
-      tab.close();
+      this.getTabById(tabId).close();
     }
     return hasTabs;
   }
@@ -190,7 +243,7 @@ export default class SidebarSlider {
       this.historyTabIds[this.historyTabIds.length - 1] !== target
     ) {
       const tabId = this.historyTabIds[this.historyTabIds.length - 1];
-      const tab = tabId instanceof SliderSuperTab ? tabId : this.tabs.get(tabId);
+      const tab = this.getTabById(tabId);
 
       const confirmation = tab?.isConfirmationNeededOnClose?.();
       if(confirmation) {
@@ -254,12 +307,15 @@ export default class SidebarSlider {
   }
 
   protected onCloseTab(id: number | SliderSuperTab, animate: boolean, isNavigation?: boolean) {
+    const tab = this.getTabById(id);
     if(!isNavigation) {
-      appNavigationController.removeByType(this.navigationType, true);
+      if(this.removeOwnNavigationItem(tab) === undefined) {
+        appNavigationController.removeByType(this.navigationType, true);
+      }
+
       this.onTabsCountChange?.();
     }
 
-    const tab: SliderSuperTab = id instanceof SliderSuperTab ? id : this.tabs.get(id);
     if(tab) {
       tab.resetShown();
 
@@ -327,7 +383,8 @@ export default class SidebarSlider {
   // * brings the slider into sight where it can be out of it — the right sidebar does
   public reveal() {}
 
+  /** Whether a tab of this slider is open in the navigation - not a page a popup over the column pushed of its type */
   public hasTabsInNavigation() {
-    return !!appNavigationController.findItemByType(this.navigationType);
+    return !!appNavigationController.findItemByContext(this.navigationContext);
   }
 }

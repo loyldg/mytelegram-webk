@@ -2,18 +2,14 @@ import {IS_WEBM_SUPPORTED} from '@environment/videoSupport';
 import {rgbIntToHex} from '@helpers/color';
 import {MediaSize} from '@helpers/mediaSize';
 import mediaSizes from '@helpers/mediaSizes';
-import {EmojiStatus, DocumentAttribute, Document} from '@layer';
+import {ignoreCancelled} from '@helpers/middleware';
+import {EmojiStatus, Document} from '@layer';
 import rootScope from '@lib/rootScope';
 import {Sparkles} from '@components/sparkles';
 import wrapSticker from '@components/wrappers/sticker';
+import markTextColorEmoji from '@components/wrappers/markTextColorEmoji';
 
 const RENDER_SPARKLES = false; // performance issues
-
-// * a load our own middleware cancelled is not a failure - it is the same "nothing to render
-// * anymore" that the middleware guards below return on. Anything else still surfaces.
-const ignoreCancelled = (err: ApiError) => {
-  if(err?.type !== 'MIDDLEWARE') throw err;
-};
 
 export default async function wrapEmojiStatus({
   wrapOptions,
@@ -29,13 +25,11 @@ export default async function wrapEmojiStatus({
   container.classList.add('emoji-status');
   const result = await rootScope.managers.acknowledged.appEmojiManager.getCustomEmojiDocument(emojiStatus.document_id);
   const wrap = async(doc: Document.document) => {
-    if(!middleware()) return;
+    // * the server may not know the emoji
+    if(!doc || !middleware()) return;
     const loadPromises: Promise<any>[] = [];
 
-    const attribute = doc.attributes.find((attr) => attr._ === 'documentAttributeCustomEmoji') as DocumentAttribute.documentAttributeCustomEmoji;
-    if(attribute && attribute.pFlags.text_color) {
-      container.classList.add('emoji-status-text-color');
-    }
+    markTextColorEmoji(container, doc);
 
     const {render} = await wrapSticker({
       doc,

@@ -4,7 +4,7 @@
  * https://github.com/morethanwords/tweb/blob/master/LICENSE
  */
 
-import PopupElement from '@components/popups/indexTsx';
+import PopupElement, {usePopupContext} from '@components/popups/indexTsx';
 import {createEffect, createMemo, createRenderEffect, createSignal, createUniqueId, For, JSX, Match, on, onCleanup, onMount, Show, Switch} from 'solid-js';
 import bigInt from 'big-integer';
 import {i18n} from '@lib/langPack';
@@ -44,7 +44,8 @@ import {
 } from '@components/wallet/send';
 import type {WalletTransferLink} from '@components/wallet/recipient';
 import type {WalletConfirmParams} from '@components/wallet/screens/confirm';
-import {compareNanos, formatGramsCut, gramsToNumber, groupAddress} from '@components/wallet/format';
+import {compareNanos, formatGramsCut, groupAddress} from '@components/wallet/format';
+import {formatGramsWithUnit} from '@components/wallet/transferText';
 import {fiatToNanos, nanosToFiat} from '@components/wallet/fiatAmount';
 import {runWalletSendFlight} from '@components/wallet/sendAnimation';
 import {clock} from '@components/wallet/visual/clock';
@@ -107,11 +108,6 @@ function displayDecimal(text: string) {
   return grouped(whole) + (fraction ? '.' + fraction : '');
 }
 
-/** `12.5 Grams`, `1 Gram`: an amount with the ticker in its plural */
-function gramsText(nanos: string, text: string) {
-  return I18n.format('Wallet.GramsAmount', true, [text, I18n.format('Wallet.Card.Ticker', true, [gramsToNumber(nanos)])]);
-}
-
 function errorType(error: any): string {
   return error?.type || error?.message || '';
 }
@@ -169,12 +165,11 @@ function Collapse(props: {open: boolean, class?: string, children: JSX.Element})
   );
 }
 
-/** «Deposit funds ›»: on to Add Funds */
+/** «Deposit funds ›»: on to Add Funds — the arrow is the string's own; pressed and hovered as a link in text is */
 function DepositLink(props: {onClick: () => void}) {
   return (
-    <A11yButton as="span" class={styles.deposit} onClick={props.onClick}>
+    <A11yButton as="span" class={styles.deposit} data-text-link onClick={props.onClick}>
       {i18n('Wallet.Send.DepositFunds')}
-      <IconTsx icon="next" class={styles.depositArrow} />
     </A11yButton>
   );
 }
@@ -201,6 +196,7 @@ export default function WalletAmountScreen(props: {
   active: () => boolean
 }) {
   const wallet = useWallet();
+  const popup = usePopupContext();
   const store = wallet.store;
   const recipient = props.params.recipient;
   const peerId = recipient.userId ? recipient.userId.toPeerId(false) : undefined;
@@ -310,10 +306,10 @@ export default function WalletAmountScreen(props: {
   // * what the fee line says: the last of it stays while the line fades away
   const feeShown = createMemo<FeeDisplay>((prev) => feeDisplay().kind === 'hidden' ? prev : feeDisplay(), {kind: 'loading'});
 
-  // * the deposit link: in place of the balance when there is none, after "Insufficient funds." otherwise (iOS)
+  // * the deposit link: over the button when there is nothing to send, after "Insufficient funds." otherwise (iOS); the
+  // * balance itself is the header's
   const showDeposit = () => balanceKnown() && (zeroBalance() || insufficient() || (!hasAmount() && !positiveBalance()));
   const depositInline = () => !zeroBalance() && (hasAmount() || positiveBalance());
-  const showBalance = () => balanceKnown() && (hasAmount() || positiveBalance()) && !zeroBalance();
   const showRate = () => hasAmount() && !!rate();
 
   const canSend = () => hasAmount() &&
@@ -340,7 +336,7 @@ export default function WalletAmountScreen(props: {
       setChipReady(true);
     }, () => setChipReady(true));
   } else {
-    setTitle(recipient.domain || I18n.format('Wallet.Recipient.Address', true));
+    setTitle(recipient.domain || I18n.format('WalletGramWalletAddress', true));
   }
 
   let encryptionCheck: Promise<boolean>;
@@ -368,7 +364,7 @@ export default function WalletAmountScreen(props: {
     hotReloadGuard.appImManager.setInnerPeer({peerId});
   };
 
-  const copyAddress = () => copyWalletAddress(recipient.address, 'Wallet.TonAddressCopied');
+  const copyAddress = () => copyWalletAddress(recipient.address, 'WalletAddressCopiedBulletin');
 
   /** ⓘ: whose wallet this is — a Telegram user's, linked to their account, or an address of nobody known (iOS) */
   const showRecipientInfo = async() => {
@@ -386,14 +382,14 @@ export default function WalletAmountScreen(props: {
       link.classList.add(styles.recipientLink);
       link.textContent = nick() || title();
       link.addEventListener('click', then(openChat));
-      description = i18n('Wallet.Recipient.LinkedAddress', [link]);
+      description = i18n('WalletAddressLinkedToUser', [link]);
     } else {
-      description = i18n('Wallet.Recipient.UnlinkedAddress');
+      description = i18n('WalletAddressNoLinkedAccount');
     }
 
     confirmationPopup({
       title: peerId ?
-        I18n.format('Wallet.Send.RecipientWallet', true, [firstName() || title()]) :
+        I18n.format('WalletUserWallet', true, [firstName() || title()]) :
         I18n.format('Wallet.Send.UnlinkedWallet', true),
       description,
       content: <RecipientAddressCard address={recipient.address} onCopy={then(copyAddress)} />,
@@ -603,7 +599,6 @@ export default function WalletAmountScreen(props: {
       nanograms: nanos(),
       comment: text || undefined,
       encryptComment: text ? encrypting() : undefined,
-      payload: text ? undefined : props.params.payload,
       expiresAt: props.params.expiresAt,
       sendAll: sendAll() || undefined
     };
@@ -717,7 +712,6 @@ export default function WalletAmountScreen(props: {
       const params: WalletConfirmParams = {
         ...finalDraft(),
         canEncrypt: canEncrypt(),
-        linkPayload: props.params.payload,
         openChat: props.params.openChat && !props.params.fromChat
       };
       wallet.router.push('confirm', params);
@@ -752,7 +746,9 @@ export default function WalletAmountScreen(props: {
     else if(kind === 'point') typePoint();
     else if(kind === 'text') typeText(data);
     else if(kind === 'erase') erase();
-    else commit();
+    // * Send — its button, Enter in the amount or in the comment — is no press the window holds (a link opened it):
+    // * that one was meant for whatever was there before
+    else if(popup.pressHold?.take() !== false) commit();
   };
 
   // MARK: Fee
@@ -1026,11 +1022,11 @@ export default function WalletAmountScreen(props: {
    * The Grams to the last digit: what the button says is what goes (fiat typed is in whole hundredths of a Gram)
    */
   const sendTitle = (): string => {
-    if(confirms) return I18n.format('Wallet.Continue', true);
+    if(confirms) return I18n.format('WalletContinue', true);
     const amount = hasAmount() ?
-      gramsText(nanos(), formatNanoton(nanos(), GRAM_DECIMALS, true)) :
+      formatGramsWithUnit(nanos(), formatNanoton(nanos(), GRAM_DECIMALS, true)) :
       I18n.format('Wallet.Card.Ticker', true, [0]);
-    return I18n.format('Wallet.Send.Amount', true, [amount]);
+    return I18n.format('WalletSendAmount', true, [amount]);
   };
 
   const sendSubtitle = (): string => {
@@ -1047,8 +1043,11 @@ export default function WalletAmountScreen(props: {
 
   return (
     <div ref={root} class={styles.root}>
-      <WalletHeader title="Wallet.SendTitle" back>
-        <WalletHeaderBalance nanos={balance()} />
+      <WalletHeader title="WalletSendGrams" back>
+        {/* * only a balance the wallet's state confirms: an unknown one is no zero */}
+        <Show when={balanceKnown()}>
+          <WalletHeaderBalance nanos={balance()} />
+        </Show>
       </WalletHeader>
 
       <div class={styles.body}>
@@ -1096,7 +1095,7 @@ export default function WalletAmountScreen(props: {
           <button
             type="button"
             class={classNames('btn-icon', styles.chipHelp)}
-            aria-label={I18n.format(peerId ? 'Wallet.Send.RecipientWallet' : 'Wallet.Send.UnlinkedWallet', true, [firstName() || title()])}
+            aria-label={I18n.format(peerId ? 'WalletUserWallet' : 'Wallet.Send.UnlinkedWallet', true, [firstName() || title()])}
             onClick={showRecipientInfo}
           >
             <IconTsx icon="info" />
@@ -1154,13 +1153,13 @@ export default function WalletAmountScreen(props: {
 
           <Collapse open={insufficient()}>
             <div class={styles.status}>
-              <span class={styles.insufficient}>{i18n('Wallet.Send.InsufficientFunds')}</span>
+              <span class={styles.insufficient}>{i18n('WalletInsufficientFunds')}</span>
               <Show when={depositInline()}>
                 <DepositLink onClick={() => wallet.router.push('receive')} />
               </Show>
             </div>
           </Collapse>
-          <span class="sr-only" role="alert">{insufficient() && i18n('Wallet.Send.InsufficientFunds')}</span>
+          <span class="sr-only" role="alert">{insufficient() && i18n('WalletInsufficientFunds')}</span>
         </div>
 
         {/* * faded out while the gem is sent, it is out of reach too */}
@@ -1177,28 +1176,22 @@ export default function WalletAmountScreen(props: {
                 <Row.CheckboxField>
                   <CheckboxFieldTsx checked={makePublic()} onChange={setMakePublic} />
                 </Row.CheckboxField>
-                <Row.Title>{i18n('Wallet.CommentMakePublic')}</Row.Title>
+                <Row.Title>{i18n('WalletMakeCommentPublic')}</Row.Title>
               </Row>
             </Show>
             {/* * nothing is claimed while it is not known whether the recipient can read a private one */}
             <Show when={canEncrypt() !== undefined || makePublic()}>
-              <div class={styles.commentCaption}>{i18n(encrypting() ? 'Wallet.CommentPrivate' : 'Wallet.CommentPublic')}</div>
+              <div class={styles.commentCaption}>{i18n(encrypting() ? 'WalletPrivateCommentInfo' : 'WalletPublicCommentInfo')}</div>
             </Show>
           </Show>
         </div>
 
         <div ref={summary} class={styles.summary}>
-          <div class={styles.balanceSlot}>
-            <div ref={inertWhen(() => !showBalance())} class={classNames(styles.summaryLine, !showBalance() && styles.faded)}>
-              {i18n('Wallet.Send.Balance', [gramsText(balance(), formatGramsCut(balance(), 2))])}
-            </div>
-            <div
-              ref={inertWhen(() => !(showDeposit() && !depositInline()))}
-              class={classNames(styles.summaryLine, styles.depositSlot, !(showDeposit() && !depositInline()) && styles.faded)}
-            >
+          <Collapse open={showDeposit() && !depositInline()}>
+            <div class={classNames(styles.summaryLine, styles.depositSlot)}>
               <DepositLink onClick={() => wallet.router.push('receive')} />
             </div>
-          </div>
+          </Collapse>
           <Collapse open={feeDisplay().kind !== 'hidden'}>
             <div class={styles.summaryLine}>
               {i18n('Wallet.Send.NetworkFee')}
@@ -1208,7 +1201,7 @@ export default function WalletAmountScreen(props: {
                   <span class={classNames('shimmer', styles.feePlaceholder)} aria-hidden="true" />
                 </Match>
                 <Match when={feeShown().kind === 'value' && (feeShown() as {nanos: string}).nanos} keyed>
-                  {(fee) => gramsText(fee, formatGramsCut(fee, FEE_DECIMALS))}
+                  {(fee) => formatGramsWithUnit(fee, formatGramsCut(fee, FEE_DECIMALS))}
                 </Match>
               </Switch>
             </div>
@@ -1219,20 +1212,19 @@ export default function WalletAmountScreen(props: {
       <PopupElement.Footer>
         <PopupElement.FooterButton
           ref={(element) => sendButton = element}
-          class={classNames(styles.continue, (busy() || checking()) && styles.busy)}
           disabled={!canSend()}
+          pending={busy() || checking()}
           callback={() => {
             handle('send');
             return false;
           }}
         >
-          <span class={styles.continueLabel}>
+          <span class={styles.sendLabel}>
             <span class={styles.sendTitle}>{sendTitle()}</span>
             <span class={classNames(styles.sendSubtitle, sendSubtitle() && styles.open)} aria-hidden={!sendSubtitle()}>
               <span dir="ltr">{shownSubtitle()}</span>
             </span>
           </span>
-          <span class={styles.spinner} aria-hidden="true" />
         </PopupElement.FooterButton>
       </PopupElement.Footer>
 

@@ -32,6 +32,8 @@ import {markEmojiLayoutMoving} from '@lib/customEmoji/layoutWatch';
 import getViewportSlice from '@helpers/dom/getViewportSlice';
 import copyElement, {CopyPairs, keepStyle, paintPlayerFrame} from '@components/chat/copyElement';
 import drawMediaToCanvas from '@helpers/canvas/drawMediaToCanvas';
+import getLayoutScale from '@helpers/dom/getLayoutScale';
+import {insetClipPath} from '@helpers/dom/boxGeometry';
 import type CustomEmojiElement from '@lib/customEmoji/element';
 import {settleSendingStatusIconCopy} from '@components/sendingStatusIcon';
 import {markOutgoingMessageGradientHeld, measureOutgoingMessageGradientHold, readOutgoingMessageGradient} from '@helpers/outgoingMessageGradient';
@@ -60,6 +62,7 @@ import {
   getShapeTracks,
   getTailOffset,
   isVisible,
+  paintShapeGradient,
   Point,
   snapBox,
   startOnNextFrame,
@@ -69,6 +72,7 @@ import {
   Tracks
 } from '@components/chat/bubbleShape';
 import styles from '@components/chat/bubbleTransitions.module.scss';
+import serviceStyles from '@components/chat/bubbles/service.module.scss';
 
 // as long as Android changes a message (ChatListItemAnimator.DEFAULT_DURATION)
 const DURATION = 250;
@@ -144,6 +148,8 @@ type BubbleCapture = {
   },
   // whether it had a text at all
   hadText: boolean,
+  // where it stood, if it was highlighted (`HIGHLIGHTED`): the highlight behind it goes from there with it
+  row?: Box,
   time?: {
     from: Point,
     copy: HTMLElement,
@@ -253,8 +259,12 @@ function getTimeAnchor(time: HTMLElement): Anchor {
   return {right: getComputedStyle(time).direction !== 'rtl', bottom: true};
 }
 
-// what draws a background of its own in a bubble: a quote, a reaction, a tag's body (its point is a picture at its end)
-const OWN_BACKGROUNDS = '.quote-like, reaction-element.reaction-block, reaction-element.reaction-tag > .reaction-tag-background';
+// what a service message shows under its line, on a background of its own: a gift, a transfer and its comment
+const SERVICE_ADDON = '.' + serviceStyles.addon;
+// what draws a background of its own in a bubble: a quote, a reaction, a tag's body (its point is a picture at its end),
+// what a service message shows under its line
+const OWN_BACKGROUNDS = '.quote-like, reaction-element.reaction-block, ' +
+  'reaction-element.reaction-tag > .reaction-tag-background, ' + SERVICE_ADDON;
 
 const isReactions = (element: Element) => element.localName === 'reactions-element';
 const isReaction = (element: Element) => element.localName === 'reaction-element';
@@ -319,6 +329,11 @@ function getParts(content: HTMLElement) {
 }
 
 const isGradient = (element: Element) => element.classList.contains('bubble-gradient');
+
+// a bubble lit as the context menu's target, as a selected message, or as the one jumped to: by a stripe behind it, as
+// tall as it is (its `::after`), which is laid out at once as big as it ends
+const HIGHLIGHTED = '.is-active, .is-selected, .is-highlighted';
+const canMovePseudo = typeof KeyframeEffect !== 'undefined' && 'pseudoElement' in KeyframeEffect.prototype;
 
 // the part an element is in: the nearest of those holding it, the last of them as the parts go from the outside in
 function getHolder<T>(parts: T[], elementOf: (part: T) => HTMLElement, element: HTMLElement) {
@@ -401,7 +416,8 @@ function copyCustomEmoji(element: HTMLElement, copies: CopyPairs) {
   });
 }
 
-// a reaction's count: what it reads, and where it stands from the reaction's start and top
+// a reaction's count: what it reads, and where it stands from the reaction's start and top, in the reaction's pixels
+// (a paid one is drawn bigger while it is pressed)
 function captureCounter(element: HTMLElement, box: Box, anchor: Anchor): PartCapture['counter'] {
   const counter = element.querySelector<HTMLElement>(':scope > .reaction-counter');
   if(!counter || !isVisible(counter)) {
@@ -409,11 +425,12 @@ function captureCounter(element: HTMLElement, box: Box, anchor: Anchor): PartCap
   }
 
   const rect = counter.getBoundingClientRect();
+  const scale = getLayoutScale(element, box);
   return {
     text: counter.textContent,
     count: (element as ReactionElement).reactionCount?.count,
     copy: makeCopy(counter, [styles.counterCopy]),
-    offset: {x: anchor.right ? box.right - rect.right : rect.left - box.left, y: rect.top - box.top}
+    offset: {x: (anchor.right ? box.right - rect.right : rect.left - box.left) / scale, y: (rect.top - box.top) / scale}
   };
 }
 
@@ -466,6 +483,7 @@ function isSeen(container: HTMLElement) {
 /**
  * @param replacing it is to be rendered anew: any of its parts can be gone, and has a picture taken
  * @param textOf its text may change: a picture of it is taken
+ * @param regrouping it may join a group or leave one: its name, shown first in a group only, has a picture taken
  */
 function captureBubble(
   bubble: HTMLElement,
@@ -473,7 +491,8 @@ function captureBubble(
   rect: DOMRect,
   motion: boolean,
   replacing: boolean,
-  textOf: boolean
+  textOf: boolean,
+  regrouping: boolean
 ): BubbleCapture {
   const style = getComputedStyle(content);
   const capture: BubbleCapture = {
@@ -500,6 +519,10 @@ function captureBubble(
   }
 
   if(motion) {
+    if(canMovePseudo && bubble.matches(HIGHLIGHTED)) {
+      capture.row = toBox(bubble.getBoundingClientRect());
+    }
+
     // a box that cuts what it holds (media) cannot be drawn bigger or smaller than it is
     if(style.overflow === 'visible') {
       capture.background = getBubbleBackground(content, style, rect);
@@ -521,9 +544,16 @@ function captureBubble(
     const anchor = getAnchor(element, rect);
     const box = toBox(element.getBoundingClientRect());
     const copies: CopyPairs = new Map();
-    const copy = replacing || isSwapped(element) ? makeCopy(element, [styles.copy], copies) : undefined;
+    const isName = regrouping && element.classList.contains('name');
+    const copy = replacing || isSwapped(element) || isName ? makeCopy(element, [styles.copy], copies) : undefined;
     if(copy) {
       copyCustomEmoji(element, copies);
+    }
+
+    // * shown first in a group only (`.bubble:not(.is-group-first) .name`): its picture, in the bubble, keeps showing
+    // * once the bubble is not
+    if(isName) {
+      keepStyle(element, copy, ['display']);
     }
 
     capture.parts.push({
@@ -618,6 +648,14 @@ export class BubbleTransition {
     private motion: boolean
   ) {}
 
+  /**
+   * The bubbles it shows changing. While it plays, the background of each is drawn by it, not by the bubble
+   * (`.morphing`): what reads a bubble's colours then reads none
+   */
+  public get bubbles() {
+    return this.captures.map(({bubble, replacement}) => replacement ?? bubble);
+  }
+
   /** The bubble `source` was is rendered anew as `bubble`: the change is shown in that one */
   public replace(source: HTMLElement, bubble: HTMLElement) {
     const capture = this.captures.find((capture) => capture.bubble === source);
@@ -662,14 +700,15 @@ export class BubbleTransition {
 
     // a way that goes nowhere (a background that only grows across does not move up) is where it ends: no
     // animation for the compositor to run and the page to restyle every frame
-    const moving = tracks.filter(({element, keyframes}) => {
+    const moving = tracks.filter(({element, keyframes, pseudoElement}) => {
       const last = keyframes[keyframes.length - 1];
       const still = keyframes.every((keyframe) => keyframe.transform === last.transform &&
         keyframe.translate === last.translate &&
         keyframe.scale === last.scale &&
-        keyframe.opacity === last.opacity);
+        keyframe.opacity === last.opacity &&
+        keyframe.clipPath === last.clipPath);
       // where it is anyway (a part of the message that only moves across) is left as it is
-      if(still && !/^(translate[XY]\(0px\)|0px 0px)$/.test((last.transform ?? last.translate) as string)) {
+      if(still && !pseudoElement && !/^(translate[XY]\(0px\)|0px 0px)$/.test((last.transform ?? last.translate) as string)) {
         if(last.transform !== undefined) element.style.transform = last.transform as string;
         if(last.translate !== undefined) element.style.translate = last.translate as string;
       }
@@ -710,6 +749,8 @@ export class BubbleTransition {
     const wrapper = content.parentElement;
     const rect = content.getBoundingClientRect();
     const origin: Point = {x: rect.left, y: rect.top};
+
+    this.playHighlight(capture, tracks);
 
     if(capture.ghost && capture.ghost.kind !== getKind(capture.replacement)) {
       this.playKindChange(capture, content, rect, origin, tracks, cleanups);
@@ -1047,6 +1088,41 @@ export class BubbleTransition {
   }
 
   /**
+   * The stripe a highlighted bubble is lit by goes from where the bubble stood to where it stands, as the messages
+   * about it do, rather than standing over them as tall as it ends: moved and stretched about its middle
+   */
+  private playHighlight(capture: BubbleCapture, tracks: Track[]) {
+    const bubble = capture.replacement ?? capture.bubble;
+    if(!capture.row || !bubble.matches(HIGHLIGHTED)) {
+      return;
+    }
+
+    const style = getComputedStyle(bubble, '::after');
+    if(style.display === 'none' || style.position !== 'absolute') {
+      return;
+    }
+
+    // from the bubble's edges, as it is laid out by them
+    const [top, bottom] = [parseFloat(style.top), parseFloat(style.bottom)];
+    const stripe = (box: Box | DOMRect) => ({top: box.top + top, bottom: box.bottom - bottom});
+    const [from, to] = [stripe(capture.row), stripe(bubble.getBoundingClientRect())];
+    const scale = (from.bottom - from.top) / (to.bottom - to.top);
+    const y = (from.top + from.bottom - to.top - to.bottom) / 2;
+    if(!isFinite(scale) || (Math.abs(y) < .5 && Math.abs(scale - 1) * (to.bottom - to.top) < .5)) {
+      return;
+    }
+
+    // its own transform (centring it across) goes on under the way
+    const base = style.transform && style.transform !== 'none' ? ' ' + style.transform : '';
+    tracks.push({
+      element: bubble,
+      pseudoElement: '::after',
+      keyframes: [{transform: `translateY(${y}px) scaleY(${scale})${base}`}, {transform: `translateY(0px) scaleY(1)${base}`}],
+      easing: EASING_Y
+    });
+  }
+
+  /**
    * What stands where it ends going there from `own` away, across by its `translate` and up by its `transform`, each
    * on its curve: a transform of its own (a button turned round) goes on under the way, and an axis it does not go along
    * is left alone
@@ -1079,9 +1155,10 @@ export class BubbleTransition {
   ) {
     const rect = element.getBoundingClientRect();
     const nextRect = next.getBoundingClientRect();
+    const scale = getLayoutScale(element, rect);
     const nextCopy = makeCopy(next, [styles.counterCopy]);
-    nextCopy.style[side] = `${side === 'right' ? rect.right - nextRect.right : nextRect.left - rect.left}px`;
-    nextCopy.style.top = `${nextRect.top - rect.top}px`;
+    nextCopy.style[side] = `${(side === 'right' ? rect.right - nextRect.right : nextRect.left - rect.left) / scale}px`;
+    nextCopy.style.top = `${(nextRect.top - rect.top) / scale}px`;
     this.writes.push(() => element.append(nextCopy));
     cleanups.push(() => nextCopy.remove());
 
@@ -1099,7 +1176,7 @@ export class BubbleTransition {
     };
 
     const [from, to] = [split(copy), split(nextCopy)];
-    const height = nextRect.height;
+    const height = nextRect.height / scale;
     const ways = motionTracks;
     for(let index = 0; index < Math.max(from.length, to.length); ++index) {
       const [was, is] = [from[index], to[index]];
@@ -1237,10 +1314,15 @@ export class BubbleTransition {
       });
       const fades = fromFilled !== toFilled;
       if((fromFilled || toFilled) && (isResized || fades)) {
-        // a bubble of a gradient is (nearly) all of its colour where it ends up: the shape is of that, over its piece
-        // of the gradient, which gives way (`.morphing`); one that has no background any more keeps the colour it was
-        const color = readOutgoingMessageGradient(content) ? toBackground.color : background.color;
+        // a bubble of a gradient is of the part of it where it ends up, which the shape is drawn of, its own piece giving
+        // way (`.morphing`); one that has no background any more keeps the colour it was
+        const gradient = readOutgoingMessageGradient(content);
+        const color = gradient ? toBackground.color : background.color;
         const parts = createShapeParts({...background, color, radii}, tail?.element);
+        if(gradient) {
+          paintShapeGradient(parts, gradient, to, origin);
+        }
+
         const under = createLayer();
         under.classList.add(styles.under);
         under.append(parts.background);
@@ -1290,12 +1372,21 @@ export class BubbleTransition {
     }
 
     const morphing = reaction ? styles.reactionMorphing : styles.quoteMorphing;
+    const addon = element.matches(SERVICE_ADDON);
 
     // it goes with its start, as it moves: its old box laid against where that is now
     const [oldStart, newStart] = [pointOf(quote.box, quote.anchor), pointOf(to, quote.anchor)];
     const by = subtract(newStart, oldStart);
     const from = {left: quote.box.left + by.x, top: quote.box.top + by.y, right: quote.box.right + by.x, bottom: quote.box.bottom + by.y};
     const origin: Point = {x: to.left, y: to.top};
+    // * in its own pixels, from its corner: a transform on it or above it (a card's bounce) scales what is measured
+    const scale = getLayoutScale(element, rect);
+    const own = (box: Box): Box => scale === 1 ? box : {
+      left: origin.x + (box.left - origin.x) / scale,
+      top: origin.y + (box.top - origin.y) / scale,
+      right: origin.x + (box.right - origin.x) / scale,
+      bottom: origin.y + (box.bottom - origin.y) / scale
+    };
     const radii = getRadii(style, rect);
     const parts = createShapeParts({color, shadow: 'none', radii});
     parts.background.style.opacity = '' + alpha;
@@ -1305,17 +1396,29 @@ export class BubbleTransition {
     this.writes.push(() => {
       element.prepend(layer);
       element.classList.add(morphing);
+      if(addon) element.classList.add(styles.addonMorphing);
     });
     cleanups.push(() => {
       layer.remove();
-      element.classList.remove(morphing);
+      element.classList.remove(morphing, styles.addonMorphing);
     });
+    const [ownFrom, ownTo] = [from, to].map((box) => snapBox(own(box)));
     tracks.push(...getShapeTracks(
       motionTracks,
       parts,
-      getShapePlaces(snapBox(from), origin, radii),
-      getShapePlaces(snapBox(to), origin, radii)
+      getShapePlaces(ownFrom, origin, radii),
+      getShapePlaces(ownTo, origin, radii)
     ));
+
+    // what a service message shows under its line is cut by its background as that changes: laid out as big as it
+    // ends, it would stand out of the background as it grows, and what is gone from it (a comment's cover) as it shrinks
+    if(addon) {
+      const {topLeft, topRight, bottomRight, bottomLeft} = radii;
+      const round = `${topLeft}px ${topRight}px ${bottomRight}px ${bottomLeft}px`;
+      const laidOut = own(to);
+      const inset = (box: Box) => insetClipPath(box, laidOut, round);
+      tracks.push({element, keyframes: [{clipPath: inset(ownFrom)}, {clipPath: inset(ownTo)}], easing: EASING_Y});
+    }
 
     const end: Anchor = {right: !quote.anchor.right, bottom: false};
     const endWay = subtract(subtract(pointOf(quote.box, end), oldStart), subtract(pointOf(to, end), newStart));
@@ -1520,13 +1623,15 @@ export function finishGrowth() {
  * @param busy a bubble something else animates (a message still flying in): it just changes
  * @param replacing the bubbles are to be rendered anew (`BubbleTransition.replace`)
  * @param textOf whether a bubble's text may change (`BubbleChange`): none, it may
+ * @param regrouping the bubbles may join a group or leave one (one beside them deleted): their name may go or come
  */
-export default function captureBubbleTransition({bubbles, container, busy, replacing = false, textOf}: {
+export default function captureBubbleTransition({bubbles, container, busy, replacing = false, textOf, regrouping = false}: {
   bubbles: Iterable<HTMLElement>,
   container: HTMLElement,
   busy?: (bubble: HTMLElement) => boolean,
   replacing?: boolean,
-  textOf?: (bubble: HTMLElement) => boolean
+  textOf?: (bubble: HTMLElement) => boolean,
+  regrouping?: boolean
 }) {
   // a bubble changed this way is no longer followed as it grows (`followGrowth`): the batch keeps the view in place
   bubbles = Array.from(bubbles);
@@ -1552,14 +1657,16 @@ export default function captureBubbleTransition({bubbles, container, busy, repla
     }
 
     const rect = content.getBoundingClientRect();
-    // off the screen: it just changes
-    if(rect.bottom <= containerRect.top || rect.top >= containerRect.bottom) {
+    // off the screen: it just changes. What is beside its content counts (a service message's card under its line),
+    // looked at only when the content itself is out of sight: what holds the content is in sight wherever it is
+    const isOut = (box: DOMRect) => box.bottom <= containerRect.top || box.top >= containerRect.bottom;
+    if(isOut(rect) && isOut(content.parentElement.getBoundingClientRect())) {
       continue;
     }
 
     // a change is shown at best: one that cannot be read (a picture that cannot be taken) is just made
     try {
-      captures.push(captureBubble(bubble, content, rect, motion, replacing, textOf?.(bubble) ?? true));
+      captures.push(captureBubble(bubble, content, rect, motion, replacing, textOf?.(bubble) ?? true, regrouping));
     } catch{}
   }
 

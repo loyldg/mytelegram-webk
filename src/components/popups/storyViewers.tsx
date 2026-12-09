@@ -23,8 +23,9 @@ import formatNumber from '@helpers/number/formatNumber';
 import {attachClickEvent} from '@helpers/dom/clickEvent';
 import ensureButtonSemantics from '@helpers/dom/ensureButtonSemantics';
 import createMiddleware from '@helpers/solid/createMiddleware';
+import {ignoreCancelled} from '@helpers/middleware';
 import classNames from '@helpers/string/classNames';
-import tsNow from '@helpers/tsNow';
+import {getServerTime} from '@stores/serverTime';
 import {StoryItem} from '@layer';
 import type {StoryInteraction, StoryInteractionsList} from '@appManagers/appStoriesManager';
 import apiManagerProxy from '@lib/apiManagerProxy';
@@ -141,7 +142,7 @@ function StoryViewers(props: StoryViewersPopupOptions & {
   const views = () => story().views;
   // * an account without Premium has the viewers of its stories for a day past their end, and then the
   // * reactions alone (Android)
-  const viewsExpired = createMemo(() => isUser && !premium() && tsNow(true) > story().expire_date + props.expirePeriod);
+  const viewsExpired = createMemo(() => isUser && !premium() && getServerTime() > story().expire_date + props.expirePeriod);
   const reactionsOnly = () => viewsExpired() && !!views()?.reactions_count;
   const canFilter = () => isUser && !viewsExpired() && (views()?.views_count ?? 0) >= MIN_VIEWS_TO_FILTER;
   // * contacts are told apart in a story everyone sees: another one is seen by contacts at most
@@ -475,11 +476,6 @@ function StoryViewers(props: StoryViewersPopupOptions & {
     }
   };
 
-  // * a row gone with its list (another tab, order or story) stops what it was loading
-  const ignoreGone = (err: ApiError) => {
-    if(err?.type !== 'MIDDLEWARE') throw err;
-  };
-
   const Row = (rowProps: {item: StoryInteraction}) => {
     const {item} = rowProps;
     const middleware = createMiddleware().get();
@@ -506,7 +502,7 @@ function StoryViewers(props: StoryViewersPopupOptions & {
         reaction: item.reaction,
         isMine: true,
         middleware
-      }).catch(ignoreGone);
+      }).catch(ignoreCancelled); // * a row gone with its list (another tab, order or story) stops what it was loading
 
       createEffect(() => {
         const {blocked, blockedMyStoriesFrom} = getState(item);
@@ -525,7 +521,7 @@ function StoryViewers(props: StoryViewersPopupOptions & {
         middleware,
         icon: isRepost ? 'storyrepost' : 'forward',
         after: isRepost && item.story.caption ? [' • ', i18n('StoryRepostCommented')] : undefined
-      }).catch(ignoreGone);
+      }).catch(ignoreCancelled);
 
       const shownStory = isRepost ? item.story : story();
       const {container: preview} = wrapStoryMedia({

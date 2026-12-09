@@ -1,5 +1,6 @@
 import {expect, Page, test} from '@playwright/test';
 import {PNG} from 'pngjs';
+import {layoutCounter} from './performance.helpers';
 
 /*
  * A bot's keyboard stands under the message field, .375rem below it, and the field goes up by as much -
@@ -413,6 +414,30 @@ test.describe('the bot keyboard under the field', () => {
     expect(await dismissals()).toBe(1);
   });
 
+  test('gives its place to the theme picker, which stands in for the field, and is back once the picker is closed', async({page}) => {
+    await setKeyboard(page, 2, {mid: 401});
+    await page.locator('.chat-input-main .toggle-reply-markup').click();
+    expect((await settled(page)).active).toBe(true);
+
+    const panel = page.getByRole('region', {name: 'Select theme'});
+    const togglePicker = () => page.evaluate(() => (window as any).appImManager.chat.toggleThemeChooser());
+    await togglePicker();
+    await expect(panel).toBeVisible();
+    expect((await settled(page)).active).toBe(false);
+    await page.keyboard.press('Escape');
+    await expect(panel).toBeHidden();
+    expect((await settled(page)).active).toBe(true);
+
+    // * one that comes while the picker is up opens once it is gone
+    await togglePicker();
+    await expect(panel).toBeVisible();
+    await setKeyboard(page, 2, {mid: 402, comes: true});
+    expect((await settled(page)).active).toBe(false);
+    await page.keyboard.press('Escape');
+    await expect(panel).toBeHidden();
+    expect((await settled(page)).active).toBe(true);
+  });
+
   test('a single-use keyboard goes once the user answers it with a message of their own', async({page}) => {
     await setKeyboard(page, 2, {singleUse: true, mid: 201, comes: true});
     expect((await settled(page)).active).toBe(true);
@@ -426,12 +451,7 @@ test.describe('the bot keyboard under the field', () => {
     // * the field and the keyboard are moved by the compositor and the history scrolled: a layout as it starts and
     // * one as it ends, not one a frame (a history laid out every frame was 17 or more a way)
     await setKeyboard(page, 3);
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send('Performance.enable');
-    const layouts = async() => {
-      const {metrics} = await cdp.send('Performance.getMetrics');
-      return metrics.find(({name}) => name === 'LayoutCount').value;
-    };
+    const layouts = await layoutCounter(page);
 
     // * the first way also builds the keyboard and lays it out for the first time: the ways after it are measured
     for(const [open, counted] of [[true, false], [false, false], [true, true], [false, true]]) {

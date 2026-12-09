@@ -1,8 +1,17 @@
 import {useAppSettings} from '@stores/appSettings';
 import {IS_MOBILE, IS_APPLE} from '@environment/userAgent';
+import isModKeyPressed from '@helpers/dom/isModKeyPressed';
+
+/**
+ * A key an input method has taken: while it composes, and in WebKit also the key that confirms a candidate,
+ * which comes after the composition has ended (isComposing false) and carries the code 229
+ */
+export function isImeKeyEvent(e: KeyboardEvent) {
+  return e.isComposing || e.keyCode === 229;
+}
 
 export default function isSendShortcutPressed(e: KeyboardEvent) {
-  if(e.key === 'Enter' && !IS_MOBILE && !e.isComposing) {
+  if(e.key === 'Enter' && !IS_MOBILE && !isImeKeyEvent(e)) {
     /* if(e.ctrlKey || e.metaKey) {
       this.messageInput.innerHTML += '<br>';
       placeCaretAtEnd(this.message)
@@ -17,7 +26,7 @@ export default function isSendShortcutPressed(e: KeyboardEvent) {
 
       return true;
     } else {
-      const secondaryKey = IS_APPLE ? e.metaKey : e.ctrlKey;
+      const secondaryKey = isModKeyPressed(e);
       if(e.shiftKey || (IS_APPLE ? e.ctrlKey : e.metaKey)) {
         return;
       }
@@ -32,7 +41,7 @@ export default function isSendShortcutPressed(e: KeyboardEvent) {
 }
 
 export function isNewLineShortcutPressed(e: KeyboardEvent) {
-  if(e.key !== 'Enter' || IS_MOBILE || e.isComposing || e.altKey) return false;
+  if(e.key !== 'Enter' || IS_MOBILE || isImeKeyEvent(e) || e.altKey) return false;
 
   const [appSettings] = useAppSettings();
   if(appSettings.sendShortcut === 'enter') {

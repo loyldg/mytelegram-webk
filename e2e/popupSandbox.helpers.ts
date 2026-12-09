@@ -1,4 +1,4 @@
-import {expect, type Page} from '@playwright/test';
+import {expect, type Locator, type Page} from '@playwright/test';
 
 type Story = {id: string, title: string, group: string, surface?: string};
 /** One recorded `rootScope.managers` call — what the sandbox answered, or did not. */
@@ -18,8 +18,11 @@ declare global {
       calls(): ManagerCall[],
       unhandled(): ManagerCall[]
     };
-    /** Where `openStory` parks the outcome for the poller below to pick up. */
+    /** Where `openStory` (or any work started the same way) parks the outcome for `waitForPageOutcome`. */
     popupSandboxOutcome: {error: string} | undefined;
+    /** What `addFullScreenTarget` puts in full screen, and what has been in full screen since, `none` for leaving it */
+    fullScreenTarget: HTMLElement;
+    fullScreenEntries: string[];
   }
 }
 
@@ -48,10 +51,35 @@ export async function fontsLoaded(page: Page) {
   await page.waitForFunction(() => [...document.fonts].every((face) => face.status !== 'loading'));
 }
 
+/** Two frames of the page: what a change set off has been laid out and painted */
+export function nextFrames(page: Page) {
+  return page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+/** waits until nothing in the popup `selector` finds runs an animation: it has slid in, and what fades in has */
+export function popupSettled(page: Page, selector = '.popup') {
+  return page.waitForFunction((selector) => document.querySelector(selector)
+  .getAnimations({subtree: true})
+  .every((animation) => animation.playState !== 'running'), selector);
+}
+
 /**
  * `a11y` turns the keyboard and screen-reader layer on (`?a11y=1`) — every accessibility and
  * focus suite asks for it, since it is off by default.
  */
+/**
+ * The wallet's card and gems drawn flat, without WebGL: the software one here takes a third of a second a frame. Before
+ * the page loads.
+ */
+export async function withoutWebGL(page: Page) {
+  await page.addInitScript(() => {
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(this: HTMLCanvasElement, type: string, ...args: any[]) {
+      return /webgl/.test(type) ? null : getContext.call(this, type, ...args);
+    } as typeof getContext;
+  });
+}
+
 export async function preparePopupSandbox(page: Page, keepPanel = true, {a11y = false}: {a11y?: boolean} = {}) {
   await page.goto(a11y ? '/?popups=1&a11y=1' : '/?popups=1');
   await page.waitForFunction(() => !!window.popupSandbox, null, {timeout: 30_000});
@@ -90,13 +118,47 @@ export async function openStory(page: Page, id: string): Promise<string> {
     );
   }, id);
 
-  const deadline = Date.now() + OPEN_TIMEOUT;
+  return waitForPageOutcome(page);
+}
+
+/** The Stars payment popup a story (`transaction/…`: a receipt, a prompt) opens, once it is shown (within `timeout`, ms) */
+export async function openStarsReceipt(page: Page, id: string, timeout?: number) {
+  expect(await openStory(page, id)).toBeNull();
+  const popup = page.locator('.popup-stars-pay.active');
+  await expect(popup).toBeVisible({timeout});
+  return popup;
+}
+
+/** The worker telling the tab the server's clock less this device's (seconds) has changed */
+export function setServerTimeOffset(page: Page, offset: number) {
+  return page.evaluate(async(offset) => {
+    const {default: rootScope} = await window.e2eImport('/src/lib/rootScope.ts');
+    rootScope.dispatchEventSingle('server_time_offset', offset);
+  }, offset);
+}
+
+/**
+ * The message the work a synchronous evaluate started threw with, or null, once it parked its outcome
+ * in `window.popupSandboxOutcome` (cleared before it started) - polled for the reason `openStory` gives.
+ */
+export async function waitForPageOutcome(page: Page, timeout = OPEN_TIMEOUT): Promise<string> {
+  const deadline = Date.now() + timeout;
   for(;;) {
     const outcome = await page.evaluate(() => window.popupSandboxOutcome);
     if(outcome) return outcome.error;
-    if(Date.now() > deadline) return `did not settle within ${OPEN_TIMEOUT}ms`;
+    if(Date.now() > deadline) return `did not settle within ${timeout}ms`;
     await page.waitForTimeout(20);
   }
+}
+
+/** How many of a canvas's pixels are painted: not wholly transparent. */
+export function countPaintedPixels(canvas: Locator) {
+  return canvas.evaluate((canvas: HTMLCanvasElement) => {
+    const {data} = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+    let painted = 0;
+    for(let i = 3; i < data.length; i += 4) if(data[i]) ++painted;
+    return painted;
+  });
 }
 
 /**
@@ -107,9 +169,10 @@ export async function openStory(page: Page, id: string): Promise<string> {
  * Polled with short synchronous evaluates, for the reason `openStory` gives.
  *
  * `leaveHiding`: done as soon as no popup is active, without sitting out the hide — for a caller that
- * goes on to measure the next popup rather than this one's teardown.
+ * goes on to measure the next popup rather than this one's teardown. `popupsIn`: the window the popups stand in, when
+ * the client is not in the page's own (a Document PiP window).
  */
-export async function closeStory(page: Page, story: Pick<Story, 'surface'>, {timeout = 10_000, leaveHiding = false} = {}) {
+export async function closeStory(page: Page, story: Pick<Story, 'surface'>, {timeout = 10_000, leaveHiding = false, popupsIn = page} = {}) {
   await page.evaluate(() => window.popupSandbox.closePopups());
   if(story.surface) {
     await page.waitForTimeout(400);
@@ -117,7 +180,7 @@ export async function closeStory(page: Page, story: Pick<Story, 'surface'>, {tim
   }
 
   const deadline = Date.now() + timeout;
-  while(await page.evaluate((selector) => !!document.querySelector(selector), leaveHiding ? '.popup.active' : '.popup')) {
+  while(await popupsIn.evaluate((selector) => !!document.querySelector(selector), leaveHiding ? '.popup.active' : '.popup')) {
     if(Date.now() > deadline) return false;
     await page.waitForTimeout(20);
   }
@@ -142,4 +205,81 @@ export async function openMediaEditor(page: Page, story = 'newMedia') {
   await expect(editor).toBeVisible({timeout: 30_000});
   await expect(editor).toHaveAttribute('aria-busy', 'false', {timeout: 30_000});
   return editor;
+}
+
+export type SentGroup = {stars: number, files: {name: string, size: number, type: string, isMedia: boolean, spoiler: boolean}[]};
+
+/**
+ * The `appMessagesManager.sendGrouped` calls made since the sandbox's calls were last cleared, once there are `count`
+ * of them (without it, those made so far): what each sends, read in the page, since a File comes out of it as `{}`
+ */
+export async function getSentGroups(page: Page, count?: number): Promise<SentGroup[]> {
+  const getCalls = () => page.evaluate(() => window.popupSandbox.calls()
+  .filter(({manager, method}) => manager === 'appMessagesManager' && method === 'sendGrouped')
+  .map(({args: [options]}: {args: any[]}): SentGroup => ({
+    stars: options.stars,
+    files: options.sendFileDetails.map((details: any) => ({
+      name: details.file?.name,
+      size: details.file?.size,
+      type: details.file?.type,
+      // * what the file goes as: the album's, unless it has its own
+      isMedia: 'isMedia' in details ? details.isMedia : options.isMedia,
+      spoiler: !!details.spoiler
+    }))
+  })));
+  if(count !== undefined) {
+    await expect.poll(async() => (await getCalls()).length).toBe(count);
+  }
+
+  return getCalls();
+}
+
+/** A computed colour, `color(srgb r g b / a)` or `rgba(…)` → [r, g, b, a] in 0…1 */
+export function parseColor(value: string) {
+  const srgb = value.match(/color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)/);
+  if(srgb) return [+srgb[1], +srgb[2], +srgb[3], srgb[4] === undefined ? 1 : +srgb[4]];
+  const rgb = value.match(/rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)/);
+  return [+rgb[1] / 255, +rgb[2] / 255, +rgb[3] / 255, rgb[4] === undefined ? 1 : +rgb[4]];
+}
+
+// * interface animations off; the body's classes tell the stylesheet so (the sandbox runs no `appImManager` to put them on)
+export function turnAnimationsOff(page: Page) {
+  return page.evaluate(async() => {
+    (window as any).liteMode.isAvailable = () => false;
+    const {default: applyAnimationLevelClasses} = await window.e2eImport('/src/helpers/dom/applyAnimationLevelClasses.ts');
+    applyAnimationLevelClasses(0);
+  });
+}
+
+// * something of the page that goes full screen on a click (a frame, like a Mini App's own, or a block of the page),
+// * or on the key F, for when a popup is over everything
+export async function addFullScreenTarget(page: Page, kind: 'frame' | 'block') {
+  await page.evaluate((kind) => {
+    const target = document.createElement(kind === 'frame' ? 'iframe' : 'div');
+    if(target instanceof HTMLIFrameElement) {
+      target.allowFullscreen = true;
+      target.srcdoc = '<p>A page of its own</p>';
+    } else {
+      target.textContent = 'A block of the page';
+    }
+
+    const button = document.createElement('button');
+    button.id = 'go-full-screen';
+    button.textContent = 'Full screen';
+    button.style.cssText = 'position: fixed; top: 0; left: 0; z-index: 100000';
+    button.onclick = () => target.requestFullscreen();
+    window.addEventListener('keydown', (e) => e.key === 'f' && target.requestFullscreen(), true);
+
+    window.fullScreenTarget = target;
+    window.fullScreenEntries = [];
+    document.addEventListener('fullscreenchange', () => {
+      window.fullScreenEntries.push(document.fullscreenElement?.tagName ?? 'none');
+    });
+    document.body.append(target, button);
+  }, kind);
+}
+
+export async function goFullScreen(page: Page) {
+  await page.click('#go-full-screen');
+  await page.waitForFunction(() => document.fullscreenElement === window.fullScreenTarget);
 }

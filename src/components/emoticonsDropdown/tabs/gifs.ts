@@ -13,6 +13,7 @@ import {Middleware} from '@helpers/middleware';
 import createMiddleware from '@helpers/solid/createMiddleware';
 import rootScope from '@lib/rootScope';
 import {MyDocument} from '@appManagers/appDocsManager';
+import {logger} from '@lib/logger';
 
 // * a query keeps its results (and the pages scrolled into them) for as long as the search
 // * lasts, so going back to an earlier query is instant and costs no inline bot request
@@ -168,23 +169,29 @@ export default class GifsTab extends EmoticonsTabC<any, GifsSearchResults> {
     const preloader = putPreloader(this.content, true);
 
     let rendered = 0;
-    const onGifsUpdated = (gifs: MyDocument[]) => {
+    const onGifsUpdated = this.postponedLatestEvent((gifs: MyDocument[]) => {
       masonry.update(gifs);
       rendered = gifs.length;
-    };
+    });
 
     this.managers.appGifsManager.getGifs().then((docs) => {
       masonry.addBatch(docs);
       rendered = docs.length;
+    }, (err: ApiError) => {
+      // * the saved GIFs could not be had: none are shown, as with none saved, rather than a spinner for good — a GIF
+      // saved later still comes (gifs_updated). An account switched away from meanwhile is no failure (MIDDLEWARE)
+      if(err?.type !== 'MIDDLEWARE') {
+        logger('GIFS').error('saved gifs', err);
+      }
+    }).finally(() => {
       preloader.remove();
     });
 
-    const onGifsUpdatedPostponed = this.postponedEvent(onGifsUpdated);
-    this.listenerSetter.add(rootScope)('gifs_updated', (gifs) => {
+    this.listenerSetter.add(rootScope)('gifs_updated', ({gifs, reverted}) => {
       // a shorter list means a gif was taken out of the saved ones — the user did that and has
-      // to see it go; a list of the same length is the reorder that follows using one, which
-      // waits for the panel to hide
-      (gifs.length < rendered ? onGifsUpdated : onGifsUpdatedPostponed)(gifs);
+      // to see it go, as a change of theirs that the server did not take going back; a list of
+      // the same length is the reorder that follows using one, which waits for the panel to hide
+      onGifsUpdated(gifs, !(gifs.length < rendered || reverted));
     });
 
     this.attachHelpers({

@@ -1,6 +1,6 @@
 import {SEND_PAID_WITH_STARS_DELAY} from '@appManagers/constants';
 import type {AppManagers} from '@lib/managers';
-import useStars, {setReservedStars} from '@stores/stars';
+import useStars, {reserveStars} from '@stores/stars';
 import {MOUNT_CLASS_TO} from '@config/debug';
 import rootScope from '@lib/rootScope';
 import {i18n} from '@lib/langPack';
@@ -15,6 +15,8 @@ import type Chat from '@components/chat/chat';
 import {useAppState} from '@stores/appState';
 import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import accumulate from '@helpers/array/accumulate';
+import type {RepayRequest} from '@appManagers/utils/repayRequestHandler';
 
 
 type PassedDownArgs = {
@@ -36,6 +38,8 @@ enum UserConfirmationResult {
 export type ConfirmedPaymentResult = {
   starsAmount: number;
   canUndo: boolean;
+  // * the stars held back for it in this tab while it can be undone: what it comes to lets go of them here alone
+  reservationId?: string;
 };
 
 /**
@@ -105,15 +109,41 @@ export default class PaidMessagesInterceptor {
       !!this.pendingUndoableMessage.messageCount() // Allow undo if there's some pending undoable messages already
     );
 
+    let reservationId: string;
     if(canUndo)
     {
-      setReservedStars(prev => prev + totalStarsAmount);
-      this.pendingUndoableMessage.setReserved(prev => prev + totalStarsAmount);
+      reservationId = reserveStars(totalStarsAmount);
+      this.pendingUndoableMessage.addReservation(reservationId);
 
       this.triggerUndoableMessages({peerId, messageCount, starsAmount});
     }
 
-    return {starsAmount, canUndo};
+    return {starsAmount, canUndo, reservationId};
+  }
+
+  /**
+   * Repay requests (`RepayRequest`) confirmed with the payment prepared for them. The worker sends each once, for the
+   * tab of the account that confirmed it first: what was held back here for one another tab sent is let go
+   */
+  public async confirmRepayRequests(requests: RepayRequest[], preparedPaymentResult: ConfirmedPaymentResult) {
+    const managers = bindManagersToSession(this.managers);
+    const confirmed = await Promise.all(requests.map(({id}) => {
+      return managers.appMessagesManager.confirmRepayRequest(id, preparedPaymentResult);
+    }));
+
+    const unsent = accumulate(requests.map(({messageCount}, i) => confirmed[i] ? 0 : messageCount), 0);
+    this.takeBackPayment(preparedPaymentResult, unsent);
+  }
+
+  /**
+   * A payment prepared for `messageCount` messages that this tab is not sending after all: what was held back here for
+   * them is let go, and the batch to undo no longer counts them
+   */
+  public takeBackPayment(preparedPaymentResult: ConfirmedPaymentResult | undefined, messageCount: number) {
+    const reservationId = preparedPaymentResult?.reservationId;
+    if(messageCount && reservationId) {
+      this.pendingUndoableMessage.takeBack(reservationId, messageCount, messageCount * preparedPaymentResult.starsAmount);
+    }
   }
 
   private static canUndoMessageSending(args: {userConfirmation: UserConfirmationResult, messageCount: number, starsAmount: number}) {

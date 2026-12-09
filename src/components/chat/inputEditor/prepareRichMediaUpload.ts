@@ -1,14 +1,14 @@
 import type {SendFileDetails} from '@appManagers/appMessagesManager';
 import {MAX_EDITABLE_VIDEO_SIZE} from '@components/mediaEditor/support';
 import {IS_MOV_SUPPORTED} from '@environment/videoSupport';
-import scaleMediaElement from '@helpers/canvas/scaleMediaElement';
-import photoUploadPreparation from '@helpers/canvas/photoUploadPreparation';
+import photoUploadPreparation, {encodePreparedPhoto} from '@helpers/canvas/photoUploadPreparation';
 import getFileMimeType from '@helpers/files/getFileMimeType';
 import getGifDuration from '@helpers/getGifDuration';
 import gifToVideo, {canConvertGifToVideo} from '@helpers/gifToVideo';
 import movToVideo, {isConvertibleMov} from '@helpers/movToVideo';
 import {ObjectURLScope} from '@helpers/objectUrlScope';
 import onMediaLoad from '@helpers/onMediaLoad';
+import readAudioTags from '@helpers/files/readAudioTags';
 import {renderImageFromUrlPromise} from '@helpers/dom/renderImageFromUrl';
 import {
   getRichMessageMediaFileType,
@@ -93,6 +93,7 @@ async function prepareVideo(file: File): Promise<SendFileDetails> {
 }
 
 async function prepareAudio(file: File): Promise<SendFileDetails> {
+  const tagsPromise = readAudioTags(file);
   const objectURLs = new ObjectURLScope();
   const objectUrl = objectURLs.create(file);
   const audio = document.createElement('audio');
@@ -114,11 +115,15 @@ async function prepareAudio(file: File): Promise<SendFileDetails> {
       // Upload it anyway; duration is optional in that case.
       audio.addEventListener('error', finish, {once: true});
     });
+    const {title, performer, cover} = await tagsPromise;
     return {
       file,
       duration: Number.isFinite(audio.duration) ?
         Math.max(0, Math.floor(audio.duration)) :
-        0
+        0,
+      audioTitle: title,
+      audioPerformer: performer,
+      thumb: cover
     };
   } finally {
     audio.removeAttribute('src');
@@ -140,11 +145,8 @@ async function prepareImage(file: File): Promise<SendFileDetails> {
     let height = image.naturalHeight;
 
     if(preparation) {
-      const scaled = await scaleMediaElement({
-        ...preparation,
-        media: image,
-        mimeType: 'image/jpeg'
-      });
+      // * transparent parts are drawn on white: JPEG has no alpha
+      const scaled = await encodePreparedPhoto(image, preparation, true);
       uploadFile = scaled.blob;
       width = scaled.size.width;
       height = scaled.size.height;

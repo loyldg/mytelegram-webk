@@ -6,6 +6,7 @@ import {MessageSendingParams} from '@appManagers/appMessagesManager';
 import type {RootScope} from '@lib/rootScope';
 
 import type {ApiManager} from '@appManagers/apiManager';
+import type {ApiUpdatesManager} from '@appManagers/apiUpdatesManager';
 import MTProtoMessagePort from '@lib/mainWorker/mainMessagePort';
 
 
@@ -16,6 +17,7 @@ type InvokeApiArgs = Parameters<ApiManager['invokeApi']>;
 
 type ConstructorArgs = {
   rootScope: RootScope;
+  apiUpdatesManager: ApiUpdatesManager;
 };
 
 type HandleErrorArgs = {
@@ -23,7 +25,8 @@ type HandleErrorArgs = {
   messageCount: number;
   repayCallback: RepayRequestCallback;
   paidStars: number;
-  wereStarsReserved: boolean;
+  // * the stars held back for it in the tab that confirmed it, if any (ConfirmedPaymentResult)
+  reservationId: string;
 };
 
 export type RepayRequest = {
@@ -40,6 +43,7 @@ type ApiErrorWithInvokeArgs = ApiError & {
 
 export default class RepayRequestHandler {
   private rootScope: RootScope;
+  private apiUpdatesManager: ApiUpdatesManager;
 
   private repayRequestsSeed = 0;
   private repayRequests = new Map<number, RepayRequestCallback>();
@@ -59,13 +63,18 @@ export default class RepayRequestHandler {
     };
   }
 
-  public tryRegisterRequest({error, messageCount, repayCallback, paidStars, wereStarsReserved}: HandleErrorArgs) {
+  public tryRegisterRequest({error, messageCount, repayCallback, paidStars, reservationId}: HandleErrorArgs) {
     assumeType<ApiErrorWithInvokeArgs>(error);
 
-    if(!RepayRequestHandler.canHandleError(error) || !error.invokeApiArgs) return;
-
-    const requiredStars = +error.type.replace(INSUFFICIENT_STARS_FOR_MESSAGE_PREFIX, '');
-    if(isNaN(requiredStars)) return;
+    const requiredStars = RepayRequestHandler.canHandleError(error) && error.invokeApiArgs ?
+      +error.type.replace(INSUFFICIENT_STARS_FOR_MESSAGE_PREFIX, '') :
+      NaN;
+    if(isNaN(requiredStars)) {
+      // * nothing was paid, and the tab is not asked to pay again (which lets go of them itself): the stars it held
+      // * back for the send are the user's again (a send that held none back lets go of nothing)
+      this.apiUpdatesManager.releaseReservedStars(reservationId, paidStars);
+      return;
+    }
 
     const requestId = ++this.repayRequestsSeed;
     this.repayRequests.set(requestId, repayCallback);
@@ -74,7 +83,8 @@ export default class RepayRequestHandler {
       messageCount,
       requestId,
       invokeApiArgs: error.invokeApiArgs,
-      reservedStars: wereStarsReserved ? paidStars : undefined
+      reservedStars: reservationId ? paidStars : undefined,
+      reservationId
     });
 
     return {
@@ -88,11 +98,19 @@ export default class RepayRequestHandler {
     this.rootScope.dispatchEvent('fulfill_repaid_message', {requestId});
   }
 
+  /**
+   * Sends the request again, paid as confirmed: once, for the first tab of the account to confirm it. Whether this
+   * confirmation was the one - a tab whose was not lets go of what it held back for it
+   */
   public confirmRepayRequest(requestId: number, confirmedPaymentResult: ConfirmedPaymentResult) {
     const repayCallback = this.repayRequests.get(requestId);
-    this.removeRepayRequest(requestId);
+    if(!repayCallback) {
+      return false;
+    }
 
-    repayCallback?.({confirmedPaymentResult});
+    this.removeRepayRequest(requestId);
+    repayCallback({confirmedPaymentResult});
+    return true;
   }
 
   public cancelRepayRequest(requestId: number) {

@@ -25,7 +25,6 @@ import rootScope from '@lib/rootScope';
 import {Middleware, MiddlewareHelper, getMiddleware} from '@helpers/middleware';
 import wrapRichText, {WrapRichTextOptions} from '@lib/richTextProcessor/wrapRichText';
 import wrapMessageEntities from '@lib/richTextProcessor/wrapMessageEntities';
-import tsNow from '@helpers/tsNow';
 import I18n, {LangPackKey, i18n, joinElementsWith} from '@lib/langPack';
 import buttonKeyDown from '@helpers/solid/buttonKeyDown';
 import Modes from '@config/modes';
@@ -42,7 +41,6 @@ import emoticonsDropdown from '@components/emoticonsDropdown';
 import showStoryViewersPopup from '@components/popups/storyViewers';
 import ButtonMenuToggle from '@components/buttonMenuToggle';
 import {hideToast, toastNew} from '@components/toast';
-import debounce from '@helpers/schedulers/debounce';
 import appDownloadManager from '@lib/appDownloadManager';
 import getMediaFromMessage from '@appManagers/utils/messages/getMediaFromMessage';
 import confirmationPopup from '@components/confirmationPopup';
@@ -53,6 +51,7 @@ import {AvatarNew, avatarNew} from '@components/avatarNew';
 import documentFragmentToNodes from '@helpers/dom/documentFragmentToNodes';
 import {SERVICE_PEER_ID} from '@appManagers/constants';
 import idleController from '@helpers/idleController';
+import {useIsCleaned} from '@hooks/useIsCleaned';
 import OverlayClickHandler from '@helpers/overlayClickHandler';
 import getStoryPrivacyType, {StoryPrivacyType} from '@appManagers/utils/stories/privacyType';
 import {STORY_PRIVACY_ICONS} from '@components/stories/privacyIcons';
@@ -82,6 +81,7 @@ import {IS_MOBILE} from '@environment/userAgent';
 import formatNumber from '@helpers/number/formatNumber';
 import callbackify from '@helpers/callbackify';
 import noop from '@helpers/noop';
+import createReadDebounce from '@components/stories/readDebounce';
 import {dispatchHeavyAnimationEvent} from '@hooks/useHeavyAnimationCheck';
 import deferredPromise, {CancellablePromise} from '@helpers/cancellablePromise';
 import wrapReply from '@components/wrappers/reply';
@@ -100,6 +100,8 @@ import showTooltip from '@components/tooltip';
 import safeWindowOpen from '@helpers/dom/safeWindowOpen';
 import isVideoStalled from '@helpers/dom/isVideoStalled';
 import wrapUrl from '@lib/richTextProcessor/wrapUrl';
+import {normalizeUrlProtocol} from '@lib/richTextProcessor/matchUrlProtocol';
+import wrapLinkAddress from '@components/linkAddress';
 import {showStoryReport} from '@components/popups/reportAd';
 import {useAppSettings} from '@stores/appSettings';
 import showStoriesStealthModePopup from '@components/popups/storiesStealthMode';
@@ -133,6 +135,7 @@ import {getStoryContainedPacks, storyHasContainedPacks, StoryContainedPacks, Sto
 import {attachContextMenuListener} from '@helpers/dom/attachContextMenuListener';
 import openBoosts from '@components/openBoosts';
 import type {StoryReplyMode} from '@appManagers/appStoriesManager';
+import {getServerTimeOffset} from '@stores/serverTime';
 
 const STORY_HEADER_AVATAR_SIZE = 32;
 const STORY_SCALE_SMALL = 0.33;
@@ -518,6 +521,8 @@ const StoryInput = (props: {
       createEffect(async() => {
         JSON.stringify(stories.stealthMode); // * track every key change
         chat.stealthMode = stories.stealthMode;
+        // * the stealth mode's countdown in the placeholder starts from the server's clock: drawn anew as it is set right
+        getServerTimeOffset();
         input.updateMessageInputPlaceholder(await input.getPlaceholderParams());
       });
     });
@@ -562,8 +567,8 @@ const StoryInput = (props: {
 };
 
 const JOINER = ' • ';
-// * the marks, embeddings, overrides and isolates that change the order text is shown in
-const BIDI_CONTROLS_REG_EXP = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+// * how much of a link area's address follows its host in the tooltip, which is narrow
+const MEDIA_AREA_URL_TAIL_LENGTH = 48;
 
 const renderStoryReaction = async(props: {
   reaction: Reaction,
@@ -756,12 +761,10 @@ const StoryMediaArea = (props: {
 
   const onLinkClick = () => {
     const url = (props.mediaArea as MediaArea.mediaAreaUrl).url;
-    // * the address goes under the action, as iOS and Android have it, read left to right; a
-    // * direction override in it is left out, or it could make the address read as another
-    const urlElement = document.createElement('span');
+    // * the address goes under the action, as iOS and Android have it, as it opens: read left to right, and its host
+    // * whole, on as many lines as it takes — the end of the host names the site, and the story's author chooses the rest
+    const urlElement = wrapLinkAddress(normalizeUrlProtocol(url), MEDIA_AREA_URL_TAIL_LENGTH);
     urlElement.classList.add(styles.ViewerStoryMediaAreaUrl);
-    urlElement.dir = 'ltr';
-    urlElement.textContent = url.replace(BIDI_CONTROLS_REG_EXP, '');
 
     showNotCenteredTooltip({
       callback: () => {
@@ -1135,7 +1138,7 @@ const Stories = (props: {
     const story = currentStory();
     const expireDate = (story as StoryItem.storyItem).expire_date;
     if(!expireDate) return false;
-    return expireDate <= tsNow(true);
+    return expireDate <= stories.serverNow;
   });
   const isActive = createMemo(() => stories.peer === props.state);
   const [forceReaction, setForceReaction] = createSignal(false, {equals: false});
@@ -1184,7 +1187,7 @@ const Stories = (props: {
   // * before the first of them (iOS)
   const confirmStealthReply = async() => {
     if(
-      !((stories.stealthMode?.active_until_date || 0) > tsNow(true)) ||
+      !((stories.stealthMode?.active_until_date || 0) > stories.serverNow) ||
       appSettings.seenTooltips.storyStealthReply
     ) {
       return true;
@@ -1390,7 +1393,7 @@ const Stories = (props: {
           cancelEvent(e);
           openLikePicker(button);
           // * the release of the long tap that opened it is no tap, as for a context menu
-          if(e instanceof TouchEvent || (e as PointerEvent).pointerType === 'touch') {
+          if('touches' in e || (e as PointerEvent).pointerType === 'touch') {
             button.addEventListener('touchend', cancelEvent, {once: true});
           }
         },
@@ -1803,7 +1806,7 @@ const Stories = (props: {
             }
           });
         } else {
-          const {message, totalEntities} = wrapMessageEntities(caption, entities?.slice());
+          const {message, totalEntities} = wrapMessageEntities(caption, entities);
           wrapped = wrapRichText(
             message,
             getRichTextOptions(props.state.peerId, totalEntities, loadPromises)
@@ -2008,19 +2011,20 @@ const Stories = (props: {
         <span>{subtitle()}</span>
       );
 
-      const processStoryPromise = async(promise: Promise<StoryItem.storyItem>, cached: boolean) => {
+      const processStoryPromise = async(promise: Promise<StoryItem.storyItem>) => {
         const storyItem = await promise;
         if(!middleware()) {
           return;
         }
 
-        if(cached && !storyItem.caption) {
+        // * a source deleted comes as no story at all: it is named as one without a caption is
+        if(!storyItem?.caption) {
           setSubtitle(i18n('Story'));
           return;
         }
 
         const loadPromises: Promise<any>[] = [];
-        const {message, totalEntities} = wrapMessageEntities(storyItem.caption, storyItem.entities?.slice());
+        const {message, totalEntities} = wrapMessageEntities(storyItem.caption, storyItem.entities);
         const wrapped = wrapRichText(
           message,
           getRichTextOptions(fwdFromPeerId, totalEntities, loadPromises)
@@ -2037,7 +2041,7 @@ const Stories = (props: {
         fwdFromPeerId,
         fwdFromStoryId
       ).then(async(ackedResult) => {
-        const promise = processStoryPromise(ackedResult.result, ackedResult.cached);
+        const promise = processStoryPromise(ackedResult.result);
         if(!ackedResult.cached) {
           setSubtitle(i18n('Story'));
           return;
@@ -2218,17 +2222,27 @@ const Stories = (props: {
   };
 
   const viewedStories: Set<number> = new Set();
-  const readDebounced = debounce(readStories, 5e3, true, true);
+  const readDebounced = createReadDebounce(readStories);
   createEffect(() => { // read stories
     if(!isActive()) {
       return;
     }
 
-    let lastId: number;
     createEffect(() => {
       const story = currentStory();
-      if(props.pinned && untrack(() => isExpired())) viewedStories.add(story.id);
-      readDebounced(lastId = story.id);
+      // * a story still loading (a placeholder) is not shown yet: it is read once it comes
+      if(story?._ !== 'storyItem') return;
+      // * read once it can be seen, as a chat's messages are: one that comes up in a window out of focus (the one
+      // * before it deleted, or expired) waits for the focus, and is not read if it is gone by then
+      const isCleaned = useIsCleaned();
+      idleController.getFocusPromise().then(() => {
+        if(isCleaned()) {
+          return;
+        }
+
+        if(props.pinned && untrack(() => isExpired())) viewedStories.add(story.id);
+        readDebounced(story.id);
+      });
     });
 
     onCleanup(() => {
@@ -2237,7 +2251,7 @@ const Stories = (props: {
       }
 
       readDebounced.clearTimeout();
-      readStories(lastId);
+      readStories(readDebounced.getMaxId());
     });
   });
 
@@ -2464,7 +2478,8 @@ const Stories = (props: {
         'no-scrollbar',
         styles.ViewerStoryCaption,
         repost() && caption() && styles.hasReply,
-        music() && styles.hasMusic
+        music() && styles.hasMusic,
+        mediaAreas() && !captionOpacity() && styles.overMediaAreas
       )}
       onScroll={onCaptionScroll}
     >
@@ -2500,7 +2515,8 @@ const Stories = (props: {
       return;
     }
 
-    const elapsedTime = tsNow(true) - timestamp;
+    // * none past now: a story is not posted in what is still to come, whatever the clocks say
+    const elapsedTime = Math.max(0, stories.serverNow - timestamp);
     const formatted = formatDuration(elapsedTime);
     const map: {[type in DurationType]?: LangPackKey} = {
       [DurationType.Seconds]: 'StoryJustNow',
@@ -2862,7 +2878,9 @@ const Stories = (props: {
         containedPacks.then((packs) => {
           const {inputs} = packs[kind];
           if(inputs.length) {
-            showStickersPopup(inputs, kind === 'emoji', undefined, onAnyPopupClose);
+            // * a sticker picked goes as an answer to the story, from its reply field (desktop), never to the chat
+            // * behind the viewer: a story with no reply field sends nothing
+            showStickersPopup(inputs, kind === 'emoji', storyChatInput ?? null, onAnyPopupClose);
           } else {
             onAnyPopupClose();
           }
@@ -3009,7 +3027,7 @@ const Stories = (props: {
         const onAnyPopupClose = bindOnAnyPopupClose(wasPlaying);
         const stealthMode = await managers.appStoriesManager.getStealthMode();
         // * already on: for how much longer, instead of the window that turns it on
-        const activeFor = (stealthMode?.active_until_date || 0) - tsNow(true);
+        const activeFor = (stealthMode?.active_until_date || 0) - stories.serverNow;
         if(activeFor > 0) {
           setQuizHint({
             title: i18n('Story.ToastStealthModeActiveTitle'),
@@ -3235,7 +3253,7 @@ const Stories = (props: {
 
     const viewsCount = story.views?.views_count ?? 0;
     if(!viewsCount) {
-      const isExpired = story.expire_date <= tsNow(true);
+      const isExpired = story.expire_date <= stories.serverNow;
       if(isExpired) {
         return i18n('NobodyViewsArchived');
       } else {
@@ -3300,6 +3318,11 @@ const Stories = (props: {
     const getAround = 2;
     let promise: Promise<any>;
     const getStoriesViews = async() => {
+      // let's clear after last execution, not before viewer is closed - and even if the one before never ends
+      if(cleaned) {
+        clearInterval(interval);
+      }
+
       if(promise) {
         return;
       }
@@ -3313,14 +3336,10 @@ const Stories = (props: {
 
       const ids = Array.from(viewedStories);
       viewedStories.clear();
-      promise = rootScope.managers.appStoriesManager.getStoriesViews(props.state.peerId, ids).then(() => {
+      // * a request the server refuses leaves the next one to ask again
+      promise = rootScope.managers.appStoriesManager.getStoriesViews(props.state.peerId, ids).catch(noop).finally(() => {
         promise = undefined;
       });
-
-      // let's clear after last execution, not before viewer is closed
-      if(cleaned) {
-        clearInterval(interval);
-      }
     };
     const interval = setInterval(getStoriesViews, 10e3);
 
@@ -3750,11 +3769,13 @@ const Stories = (props: {
         </Transition>
         {/* Media areas are part of the story, not of the interface drawn over it — holding to
           pause fades the interface away and has to leave them where they are (iOS keeps them in
-          the content view for the same reason), so they live outside `hideOnSmall`. */}
+          the content view for the same reason), so they live outside `hideOnSmall` - which the
+          stylesheet stacks over them, so that an area laid over the header or the caption takes no
+          press meant for them. */}
         {mediaAreas() && (
           <div
             class={styles.ViewerStoryMediaAreas}
-            style={captionOpacity() && {'opacity': 1 - captionOpacity() * 0.5, 'z-index': 0}}
+            style={captionOpacity() && {opacity: 1 - captionOpacity() * 0.5}}
           >
             {mediaAreas()}
           </div>
@@ -4066,7 +4087,7 @@ export default function StoriesViewer(props: {
   const swipeHandler = new SwipeHandler({
     element: div,
     onSwipe: (xDiff, yDiff, e) => {
-      if(!(e instanceof TouchEvent)) {
+      if(!('touches' in e)) {
         return;
       }
 
@@ -4490,11 +4511,19 @@ export default function StoriesViewer(props: {
   };
 
   const listenerSetter = createListenerSetter();
-  let wasPlayingBeforeIdle: boolean;
-  listenerSetter.add(idleController)('change', (idle) => {
-    if(idle) {
-      wasPlayingBeforeIdle = !stories.paused;
-      actions.pause();
+  // * what opens over the viewer holds the story, and so does a window that lost the focus: it plays on, if it
+  // * played, once nothing is over it and the window has the focus again. The store holds it - a pause here would
+  // * not: a story deleted or expired meanwhile has the next one asked to play, which has to wait as well. Taken from
+  // * the event rather than `isIdle`, which is also true from the load to the first move of the mouse
+  let idle = false;
+  const checkCovered = () => {
+    actions.setCovered(idle || overlayCounter.overlaysActive > overlaysActive);
+  };
+
+  listenerSetter.add(idleController)('change', (_idle) => {
+    idle = _idle;
+    checkCovered();
+    if(_idle) {
       x.open();
       return;
     }
@@ -4508,16 +4537,9 @@ export default function StoriesViewer(props: {
       document.body.removeEventListener('mousedown', onMouseDown);
       x.close();
     }, 100);
-
-    if(wasPlayingBeforeIdle) {
-      actions.play();
-    }
   });
 
-  // * what opens over the viewer holds the story, and it plays on, if it played, once nothing is over it
-  listenerSetter.add(overlayCounter)('change', () => {
-    actions.setCovered(overlayCounter.overlaysActive > overlaysActive);
-  });
+  listenerSetter.add(overlayCounter)('change', checkCovered);
 
   let deferred: CancellablePromise<void> = deferredPromise<void>();
 

@@ -4,7 +4,7 @@
  * https://github.com/morethanwords/tweb/blob/master/LICENSE
  */
 
-import PopupElement from '@components/popups/indexTsx';
+import PopupElement, {usePopupContext} from '@components/popups/indexTsx';
 import Section from '@components/section';
 import {createEffect, createMemo, createSignal, For, on, onCleanup, Show} from 'solid-js';
 import Row from '@components/rowTsx';
@@ -46,7 +46,7 @@ export function WalletRecipientRow(props: {recipient: WalletRecipient}) {
           <For each={lines()}>{(line, index) => <>{index() ? '\n' : ''}<span dir="ltr">{line}</span></>}</For>
         </span>
       </Row.Title>
-      <Row.Subtitle>{i18n('Wallet.Details.Recipient')}</Row.Subtitle>
+      <Row.Subtitle>{i18n('WalletRecipient')}</Row.Subtitle>
     </Row>
   );
 }
@@ -57,14 +57,14 @@ export function WalletFeeRow(props: {fee: string | undefined}) {
     <Row clickable={showWalletFeesInfo}>
       <Row.Title>
         <Show when={props.fee !== undefined} fallback={<span class="preloader" />}>
-          <Show when={props.fee !== 'free'} fallback={i18n('Wallet.Details.FeeFree')}>
+          <Show when={props.fee !== 'free'} fallback={i18n('WalletFeePaidByTelegram')}>
             <Show when={props.fee} fallback="—">
               <>≈ <WalletTonAmount nanos={props.fee} /></>
             </Show>
           </Show>
         </Show>
       </Row.Title>
-      <Row.Subtitle>{i18n('Wallet.Details.Fee')}</Row.Subtitle>
+      <Row.Subtitle>{i18n('WalletFee')}</Row.Subtitle>
     </Row>
   );
 }
@@ -72,8 +72,6 @@ export function WalletFeeRow(props: {fee: string | undefined}) {
 export type WalletConfirmParams = WalletSendDraft & {
   /** whether the recipient can read a private comment, as the amount screen found out; asked here when not known */
   canEncrypt?: boolean,
-  /** the link's own body, for when the comment is taken away here again */
-  linkPayload?: string,
   /** a link's or a profile's send: to a Telegram user it ends in their chat */
   openChat?: boolean
 };
@@ -86,6 +84,7 @@ export type WalletConfirmParams = WalletSendDraft & {
  */
 export default function WalletConfirmScreen(props: {params: WalletConfirmParams}) {
   const wallet = useWallet();
+  const popup = usePopupContext();
   const store = wallet.store;
   const draft = props.params;
   const recipient = draft.recipient;
@@ -115,9 +114,7 @@ export default function WalletConfirmScreen(props: {params: WalletConfirmParams}
     return {
       ...draft,
       comment: text || undefined,
-      encryptComment: text ? encrypting() : undefined,
-      // * the link's own body goes when no comment is written (iOS)
-      payload: text ? undefined : draft.payload ?? draft.linkPayload
+      encryptComment: text ? encrypting() : undefined
     };
   };
 
@@ -222,19 +219,20 @@ export default function WalletConfirmScreen(props: {params: WalletConfirmParams}
         <WalletCommentField
           value={comment()}
           onInput={setComment}
-          onEnter={send}
+          // * Enter is Send, unless the window holds its presses (a link opened it): as the button's own press
+          onEnter={() => popup.pressHold?.take() !== false && send()}
           disabled={busy()}
           lock={canEncrypt() === true ? {encrypted: encrypt(), onToggle: () => setEncrypt((value) => !value)} : undefined}
           handleRef={(handle) => commentField = handle}
         />
         <Show when={comment().trim() && (canEncrypt() !== undefined || !encrypt())}>
-          <div class={styles.caption}>{i18n(encrypting() ? 'Wallet.CommentPrivate' : 'Wallet.CommentPublic')}</div>
+          <div class={styles.caption}>{i18n(encrypting() ? 'WalletPrivateCommentInfo' : 'WalletPublicCommentInfo')}</div>
         </Show>
       </div>
       <PopupElement.Footer>
         <PopupElement.FooterButton
           ref={(element) => button = element}
-          langKey="Wallet.Send.Amount"
+          langKey="WalletSendAmount"
           langArgs={[amountText()]}
           disabled={busy() || waitsForFee() || tooLong()}
           callback={() => {

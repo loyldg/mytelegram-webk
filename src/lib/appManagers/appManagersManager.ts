@@ -30,7 +30,8 @@ type StateManagersByAccount = Record<ActiveAccountNumber, AppStateManager>;
 
 type ThreadedSharedWorker = {
   urls: string[],
-  attached: number,
+  // * the members a port of which is attached, by their place in the pool
+  members: Set<number>,
   promise: CancellablePromise<void>,
   superMessagePort?: SuperMessagePort<any, any, any>,
   threads: number
@@ -61,7 +62,7 @@ export class AppManagersManager {
     ) {
       this.threadedSharedWorkers[type] = {
         urls: [],
-        attached: 0,
+        members: new Set(),
         promise: deferredPromise(),
         superMessagePort,
         threads
@@ -115,20 +116,35 @@ export class AppManagersManager {
       });
     });
 
-    port.addEventListener('threadedPort', (type, source, event) => {
+    port.addEventListener('threadedPort', ({type, member}, source, event) => {
       const threadedWorker = this.threadedSharedWorkers[type];
       const port = event.ports[0];
-      // A threaded worker can post its MessagePort before createProxyWorkerURLs
-      // has populated urls, so cap by the configured thread count instead.
-      if(threadedWorker.attached >= threadedWorker.threads) {
+      // * One port per member: every tab connected to a member hands one over, and tabs opened before the
+      // * pool grows all connect to the first. A threaded worker can post its MessagePort before
+      // * createProxyWorkerURLs has populated urls, so cap by the configured thread count too.
+      if(threadedWorker.members.has(member) || threadedWorker.members.size >= threadedWorker.threads) {
         port.close();
         return;
       }
 
-      ++threadedWorker.attached;
+      threadedWorker.members.add(member);
       threadedWorker.superMessagePort.attachPort(port);
       threadedWorker.promise?.resolve();
     });
+
+    // * The tabs make the crypto pool's members past the first only once its work asks for them: one more
+    // * at a time, asked for again only once the one asked for has come
+    let cryptoWorkersAskedFor = 0;
+    cryptoMessagePort.onBusy = () => {
+      const {members, threads} = this.threadedSharedWorkers.crypto;
+      const attached = members.size;
+      if(attached >= threads || cryptoWorkersAskedFor > attached) {
+        return;
+      }
+
+      cryptoWorkersAskedFor = attached + 1;
+      port.invokeVoid('growThreadedWorkers', {type: 'crypto', workers: cryptoWorkersAskedFor});
+    };
 
     port.addEventListener('createProxyWorkerURLs', ({originalUrl, blob, type}) => {
       const {urls, threads} = this.threadedSharedWorkers[type];
@@ -153,9 +169,7 @@ export class AppManagersManager {
 
     rootScope.addEventListener('account_logged_in', async({accountNumber, userId}) => {
       // * a new account goes to the first free slot, and Web A leaves gaps: the same one may be after it
-      const existing = (await AccountController.getAccounts()).find(([otherAccountNumber, accountData]) => {
-        return otherAccountNumber !== accountNumber && accountData.userId === userId;
-      });
+      const existing = await AccountController.findOtherSlotOf(accountNumber, userId);
       if(existing) {
         const [otherAccountNumber] = existing;
         const managersByAccount = await this.getManagersByAccount();
@@ -232,6 +246,16 @@ export class AppManagersManager {
     return this._isServiceWorkerOnline ? this.serviceMessagePort : undefined;
   }
 
+  /**
+   * The port of the service worker attached now, whether or not a tab has said it is online (another tab whose own
+   * registration failed says it is not, and this one goes on). What is asked of it for a download is its alone: one an
+   * update puts in its place knows nothing of the download, and a call addressed to this port fails as it goes
+   * (detachPort), where one for no port in particular waited for good
+   */
+  public getServiceWorkerPort() {
+    return this._serviceMessagePort;
+  }
+
   public onServiceWorkerPort(event: MessageEvent<any>) {
     if(this.serviceMessagePort) {
       this.serviceMessagePort.detachPort(this._serviceMessagePort);
@@ -264,15 +288,13 @@ export class AppManagersManager {
         requestDoc(payload) {
           return callbackify(appManagersManager.getManagersByAccount(), (managersByAccount) => {
             const {docId, accountNumber} = payload;
-            return managersByAccount[accountNumber].appDocsManager.getDoc(docId);
+            return managersByAccount[accountNumber].appDocsManager.getDocById(docId);
           });
         },
         downloadDoc(payload) {
           return callbackify(appManagersManager.getManagersByAccount(), (managersByAccount) => {
             const {docId, accountNumber} = payload;
-            const appDocsManager = managersByAccount[accountNumber].appDocsManager;
-            const doc = appDocsManager.getDoc(docId);
-            return appDocsManager.downloadDoc(doc);
+            return managersByAccount[accountNumber].appDocsManager.downloadHlsQualityFile(docId);
           });
         },
         requestAltDocsByDoc(payload) {

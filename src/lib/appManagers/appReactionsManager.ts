@@ -1,11 +1,12 @@
-import {MessagesReactions, type AvailableReaction, type Message, type MessagePeerReaction, type MessagesAvailableReactions, type Reaction, type ReactionCount, type Update, type Updates, ChatReactions, Peer, Document, MessagesSavedReactionTags, SavedReactionTag, AvailableEffect, MessagesAvailableEffects, MessageReactions, PaidReactionPrivacy} from '@layer';
+import getPaidReactionSendAsPeerId from '@appManagers/utils/reactions/getPaidReactionSendAsPeerId';
+import {MessagesReactions, type AvailableReaction, type Message, type MessagesAvailableReactions, type Reaction, type Update, type Updates, ChatReactions, Peer, Document, MessagesSavedReactionTags, SavedReactionTag, AvailableEffect, MessagesAvailableEffects, MessageReactions, PaidReactionPrivacy, type ReactionCount} from '@layer';
 import findAndSplice from '@helpers/array/findAndSplice';
-import indexOfAndSplice from '@helpers/array/indexOfAndSplice';
 import assumeType from '@helpers/assumeType';
 import callbackify from '@helpers/callbackify';
 import callbackifyAll from '@helpers/callbackifyAll';
 import noop from '@helpers/noop';
 import copy from '@helpers/object/copy';
+import deepEqual from '@helpers/object/deepEqual';
 import pause from '@helpers/schedulers/pause';
 import tsNow from '@helpers/tsNow';
 import {ReferenceContext} from '@lib/storages/references';
@@ -15,7 +16,7 @@ import isEphemeralMessageId from '@appManagers/utils/messageId/isEphemeralMessag
 import reactionsEqual from '@appManagers/utils/reactions/reactionsEqual';
 import MTProtoMessagePort from '@lib/mainWorker/mainMessagePort';
 import availableReactionToReaction from '@appManagers/utils/reactions/availableReactionToReaction';
-import filterReactionsAtUniqCap, {DEFAULT_REACTIONS_UNIQ_MAX, isMessageAtUniqReactionCap} from '@appManagers/utils/reactions/filterReactionsAtUniqCap';
+import filterReactionsAtUniqCap, {isMessageAtUniqReactionCap, resolveReactionsUniqMax} from '@appManagers/utils/reactions/filterReactionsAtUniqCap';
 import {NULL_PEER_ID, SEND_PAID_REACTION_ANONYMOUS_PEER_ID} from '@appManagers/constants';
 import insertInDescendSortedArray from '@helpers/array/insertInDescendSortedArray';
 import {BroadcastEvents} from '@lib/rootScope';
@@ -27,6 +28,9 @@ import forEachReverse from '@helpers/array/forEachReverse';
 import fixEmoji from '@lib/richTextProcessor/fixEmoji';
 import getMessageThreadId from '@appManagers/utils/messages/getMessageThreadId';
 import removeParticipantReactions from '@appManagers/utils/reactions/removeParticipantReactions';
+import overlayChosenReactions, {getChosenReactions} from '@appManagers/utils/reactions/overlayChosenReactions';
+import keepChosenReactions from '@appManagers/utils/reactions/keepChosenReactions';
+import {makeFullMid, type FullMid} from '@appManagers/utils/messages/fullMid';
 import forgetFailedRequest from '@helpers/forgetFailedRequest';
 
 const SAVE_DOC_KEYS = [
@@ -49,12 +53,16 @@ const AVAILABLE_EFFECTS_REFERENCE_CONTEXT: ReferenceContext = {
 
 const REFRESH_TAGS_INTERVAL = 10 * 60e3;
 const DELETE_PARTICIPANT_REACTIONS_REFRESH_LIMIT = 100;
+// * the messages messages.getMessagesReactions answers for at once (tdlib's MAX_MESSAGE_IDS, a server limit)
+const GET_MESSAGES_REACTIONS_LIMIT = 100;
 // const REFRESH_TAGS_INTERVAL = 15e3;
 
 export type PeerAvailableReactions = {
   type: ChatReactions['_'],
   reactions: Reaction[],
   trulyAll?: boolean,
+  // the chat's own maximum of distinct reactions on a message (its full info's reactions_limit)
+  reactionsLimit?: number,
   // reactions_uniq_max reached: the message already carries the max distinct reactions,
   // so `reactions` is narrowed to the present kinds and the custom-emoji search/packs
   // must be hidden (no new distinct reaction may be introduced).
@@ -68,19 +76,52 @@ export type SendReactionOptions = {
   onlyLocalWithUpdate?: boolean,
   onlyReturn?: boolean,
   sendAsPeerId?: PeerId,
-  count?: number
+  count?: number,
+  // * a paid reaction's: the stars held back for it in the tab that sends it (stores/stars)
+  reservationId?: string
 };
 
 export type ReactionsContext = Pick<Message.message, 'peerId' | 'mid' | 'reactions'>;
 
+/** the reactions an answer's update carries: its own, or those of the message it edits */
+const getUpdateReactions = (update: Update) => update._ === 'updateMessageReactions' ? update.reactions : (
+  update._ === 'updateEditMessage' || update._ === 'updateEditChannelMessage' ?
+    (update.message as Message.message).reactions :
+    undefined
+);
+
+/** A message's reactions while the user's own are on their way to the server */
+type ReactionsSending = {
+  /** the message's reactions as the server last told of them */
+  server: MessageReactions,
+  /** the user's as last sent, the newest first; none once those were refused: the server's are shown as they come */
+  chosen?: Reaction[],
+  /** whom they are sent as */
+  peer: Peer,
+  peerId: PeerId,
+  /** the sendings on their way */
+  requests: number,
+  /** the number of the last one sent, counting from the first on its way */
+  latest: number,
+  /** the number of the last one answered */
+  answered?: number,
+  /** the last one sent was answered while another was on its way, and was shown with the user's own put over it */
+  accepted?: boolean
+};
+
 export class AppReactionsManager extends AppManager {
   private availableReactions: AvailableReaction[];
   private availableEffects: MaybePromise<AvailableEffect[]>;
-  private sendReactionPromises: Map<string, Promise<any>>;
+  // * the user's reactions on their way, by message: what the server tells of the message's meanwhile, and what was sent
+  private reactionsSending = new Map<string, ReactionsSending>();
+  /** what the answers to earlier taps bring after the last tap's answer: older than what the message shows */
+  private staleReactions = new WeakSet<MessageReactions>();
   // private lastSendingTimes: Map<string, number>;
   private reactions: {[key in 'recent' | 'top' | 'tags']?: Reaction[]};
   private savedReactionsTags: Map<PeerId, MaybePromise<SavedReactionTag[]>>;
   private paidReactionPrivacy?: PaidReactionPrivacy
+  // * our paid reactions on their way, by what the post showed when each was put on it: what to show if it is refused
+  private paidReactionsSending = new WeakMap<MessageReactions, {shownBefore: MessageReactions}>();
 
   protected after() {
     this.clear(true);
@@ -158,7 +199,6 @@ export class AppReactionsManager extends AppManager {
 
   public clear = (init = false) => {
     if(init) {
-      this.sendReactionPromises = new Map();
       // this.lastSendingTimes = new Map();
       this.reactions = {};
     }
@@ -168,7 +208,7 @@ export class AppReactionsManager extends AppManager {
 
   public resetAvailableReactions() {
     this.availableReactions = undefined;
-    this.getAvailableReactions();
+    return this.getAvailableReactions();
   }
 
   public getAvailableReactions() {
@@ -271,7 +311,8 @@ export class AppReactionsManager extends AppManager {
       const p: PeerAvailableReactions = {
         type: chatAvailableReactions._,
         reactions: filteredChatReactions,
-        trulyAll
+        trulyAll,
+        reactionsLimit: chatFull._ === 'communityFull' ? undefined : chatFull.reactions_limit
       };
 
       if(chatAvailableReactions._ === 'chatReactionsAll' && unshiftQuickReaction) {
@@ -279,7 +320,8 @@ export class AppReactionsManager extends AppManager {
       }
 
       if(chatFull._ === 'channelFull' && chatFull.pFlags.paid_reactions_available) {
-        p.reactions.unshift({_: 'reactionPaid'});
+        // * `reactions` may be the shared top reactions cache
+        p.reactions = [{_: 'reactionPaid'} as Reaction].concat(p.reactions);
       }
 
       return p;
@@ -357,6 +399,8 @@ export class AppReactionsManager extends AppManager {
   }
 
   private unshiftQuickReactionInner(peerAvailableReactions: PeerAvailableReactions, quickReaction: Reaction | AvailableReaction) {
+    if(!quickReaction) return peerAvailableReactions;
+
     if(quickReaction._ === 'availableReaction') {
       quickReaction = availableReactionToReaction(quickReaction);
     }
@@ -431,7 +475,7 @@ export class AppReactionsManager extends AppManager {
       // reactions_uniq_max — once a message already carries the max distinct reactions,
       // narrow the picker to the kinds already present (can't introduce a new distinct one)
       // and flag it so the UI hides the custom-emoji search/packs (tdesktop/iOS/Android parity).
-      const uniqMax = appConfig?.reactions_uniq_max ?? DEFAULT_REACTIONS_UNIQ_MAX;
+      const uniqMax = resolveReactionsUniqMax(peerAvailableReactions.reactionsLimit, appConfig?.reactions_uniq_max);
       peerAvailableReactions.atUniqCap = isMessageAtUniqReactionCap(messageReactionsResults, uniqMax);
       peerAvailableReactions.reactions = filterReactionsAtUniqCap(
         peerAvailableReactions.reactions,
@@ -483,6 +527,19 @@ export class AppReactionsManager extends AppManager {
       return Promise.resolve();
     }
 
+    if(mids.length > GET_MESSAGES_REACTIONS_LIMIT) {
+      const parts: Promise<unknown>[] = [];
+      for(let i = 0; i < mids.length; i += GET_MESSAGES_REACTIONS_LIMIT) {
+        parts.push(this.getMessagesReactions(peerId, mids.slice(i, i + GET_MESSAGES_REACTIONS_LIMIT)));
+      }
+
+      return Promise.all(parts).then(noop);
+    }
+
+    const getMessage = (mid: number) => this.appMessagesManager.getMessageByPeer(peerId, mid) as Message.message;
+    // * the reactions each message had when they were asked for: one an update changed meanwhile is newer than the answer
+    const askedReactions = new Map(mids.map((mid) => [mid, copy(getMessage(mid)?.reactions)]));
+
     return this.apiManager.invokeApiSingleProcess({
       method: 'messages.getMessagesReactions',
       params: {
@@ -490,10 +547,35 @@ export class AppReactionsManager extends AppManager {
         peer: this.appPeersManager.getInputPeerById(peerId)
       },
       processResult: (updates) => {
-        this.apiUpdatesManager.processUpdateMessage(updates);
+        // * a message with no reactions left is not in the answer: it has none now, as tdlib and tdesktop take it - but
+        // * for one with a reaction of ours, which may be on its way still: the answer was asked for before it
+        const list = (updates as Updates.updates).updates;
+        if(list) {
+          const answered = new Set(list.map((update) => {
+            return update._ === 'updateMessageReactions' && this.appPeersManager.getPeerId(update.peer) === peerId ?
+              update.msg_id :
+              undefined;
+          }));
 
-        // const update = (updates as Updates.updates).updates.find((update) => update._ === 'updateMessageReactions') as Update.updateMessageReactions;
-        // return update.reactions;
+          for(const mid of mids) {
+            const message = getMessage(mid);
+            const reactions = message?.reactions;
+            if(
+              answered.has(getServerMessageId(mid)) ||
+              !reactions?.results.length ||
+              !deepEqual(reactions, askedReactions.get(mid)) ||
+              reactions.results.some((reactionCount) => reactionCount.chosen_order !== undefined) ||
+              reactions.top_reactors?.some((reactor) => reactor.pFlags.my)
+            ) {
+              continue;
+            }
+
+            // * as the server sends a message's last reaction taken off
+            list.push(this.makeMessageReactionsUpdate(peerId, message, {_: 'messageReactions', pFlags: {}, results: []}));
+          }
+        }
+
+        this.apiUpdatesManager.processUpdateMessage(updates);
       }
     });
   }
@@ -543,6 +625,25 @@ export class AppReactionsManager extends AppManager {
     });
   }
 
+  /** An update of a message's reactions, with the topic and the direct messages' chat the message is in */
+  private makeMessageReactionsUpdate(
+    peerId: PeerId,
+    message: Message.message,
+    reactions: MessageReactions
+  ): Update.updateMessageReactions {
+    const isForum = this.appPeersManager.isForum(peerId);
+    const isBotforum = this.appPeersManager.isBotforum(peerId);
+    const threadId = (isForum || isBotforum) ? getMessageThreadId(message, {isForum, isBotforum}) : undefined;
+    return {
+      _: 'updateMessageReactions',
+      peer: this.appPeersManager.getOutputPeer(peerId),
+      msg_id: getServerMessageId(message.mid),
+      top_msg_id: threadId ? getServerMessageId(threadId) : undefined,
+      saved_peer_id: message.saved_peer_id,
+      reactions
+    };
+  }
+
   private removeParticipantReactionsLocally({
     peerId,
     participantPeerId,
@@ -558,8 +659,6 @@ export class AppReactionsManager extends AppManager {
   }): number[] {
     const storage = this.appMessagesManager.getHistoryMessagesStorage(peerId);
     const messages = mid !== undefined ? [storage.get(mid)] : Array.from(storage.values());
-    const isForum = this.appPeersManager.isForum(peerId);
-    const isBotforum = this.appPeersManager.isBotforum(peerId);
     const reactionMids: number[] = [];
 
     for(const message of messages) {
@@ -571,23 +670,20 @@ export class AppReactionsManager extends AppManager {
         reactionMids.push(message.mid);
       }
 
-      const reactions = removeParticipantReactions({
-        reactions: message.reactions,
-        participantPeerId,
-        knownReaction: message.mid === (mid ?? originMid) ? knownReaction : undefined
-      });
+      const known = message.mid === (mid ?? originMid) ? knownReaction : undefined;
+      const reactions = removeParticipantReactions({reactions: message.reactions, participantPeerId, knownReaction: known});
       if(reactions === message.reactions) {
         continue;
       }
 
-      const threadId = (isForum || isBotforum) ? getMessageThreadId(message as Message.message, {isForum, isBotforum}) : undefined;
+      // * the user's own on their way are put over the server's word: the participant's go from that too
+      const sending = this.reactionsSending.get(makeFullMid(message));
+      if(sending?.server) {
+        sending.server = removeParticipantReactions({reactions: sending.server, participantPeerId, knownReaction: known});
+      }
+
       this.apiUpdatesManager.processLocalUpdate({
-        _: 'updateMessageReactions',
-        peer: this.appPeersManager.getOutputPeer(peerId),
-        msg_id: getServerMessageId(message.mid),
-        top_msg_id: threadId ? getServerMessageId(threadId) : undefined,
-        saved_peer_id: (message as Message.message).saved_peer_id,
-        reactions,
+        ...this.makeMessageReactionsUpdate(peerId, message as Message.message, reactions),
         local: true
       });
     }
@@ -680,6 +776,122 @@ export class AppReactionsManager extends AppManager {
     });
   }
 
+  /** Whether the message says who put its reactions on: a channel's post only if the server says it does */
+  private canSeeReactionsList(peerId: PeerId, reactions: MessageReactions) {
+    return !!reactions?.pFlags?.can_see_list || !this.appPeersManager.isBroadcast(peerId) || peerId.isUser();
+  }
+
+  /** Reactions in the order a message shows them: the most put on first, stars sent before all */
+  private sortReactions(reactions: MessageReactions) {
+    const availableReactions = this.availableReactions;
+    if(!reactions || !availableReactions?.length) {
+      return;
+    }
+
+    const indexes: Map<DocId | string, number> = new Map();
+    availableReactions.forEach((availableReaction, idx) => {
+      indexes.set(availableReaction.reaction, idx);
+    });
+
+    reactions.results.sort((a, b) => {
+      const id1 = (a.reaction as Reaction.reactionCustomEmoji).document_id || (a.reaction as Reaction.reactionEmoji).emoticon;
+      const id2 = (b.reaction as Reaction.reactionCustomEmoji).document_id || (b.reaction as Reaction.reactionEmoji).emoticon;
+      return (b.count - a.count) || ((indexes.get(id1) ?? 0) - (indexes.get(id2) ?? 0));
+    });
+
+    const paidReactionIndex = reactions.results.findIndex((reactionCount) => reactionCount.reaction._ === 'reactionPaid');
+    if(paidReactionIndex !== -1) {
+      reactions.results.unshift(reactions.results.splice(paidReactionIndex, 1)[0]);
+    }
+  }
+
+  /** A message's reactions from the server with the user's own put over them, as the message shows them */
+  private putChosenReactions(
+    peerId: PeerId,
+    server: MessageReactions,
+    own: Pick<ReactionsSending, 'chosen' | 'peer' | 'peerId'>,
+    countsHold?: boolean
+  ) {
+    const reactions = overlayChosenReactions(server, {
+      chosen: own.chosen,
+      countsHold,
+      peer: own.peer,
+      isMine: (peerReaction) => !!peerReaction.pFlags.my || this.appPeersManager.getPeerId(peerReaction.peer_id) === own.peerId,
+      canSeeList: this.canSeeReactionsList(peerId, server),
+      asTags: peerId === this.appPeersManager.peerId,
+      date: tsNow(true)
+    });
+    this.sortReactions(reactions);
+    return reactions;
+  }
+
+  /**
+   * A message's reactions as the server sends them, to be shown: the user's own stay chosen through those it sends the same
+   * to everyone (`min`, as tdesktop keeps `my` in MessageReactions::change), and while the user's own are on their way the
+   * server's are kept to put them over - what the server tells meanwhile is not lost, and theirs do not go and come back.
+   * `own` tells they are put over
+   */
+  public takeServerReactions(message: Message.message | Message.messageService, reactions: MessageReactions) {
+    // * an earlier tap's answer, come after the last one's (or taken in after it): the message stays as it is
+    if(reactions && this.staleReactions.has(reactions)) {
+      return {reactions: message.reactions, own: true};
+    }
+
+    const sending = this.reactionsSending.get(makeFullMid(message));
+    reactions = keepChosenReactions(sending ? sending.server : message.reactions, reactions);
+    if(!sending) {
+      return {reactions};
+    }
+
+    sending.server = reactions;
+    if(!sending.chosen) {
+      return {reactions};
+    }
+
+    // * the counts of ones sent the same to everyone may have the user's own on their way in them, or not: they are left
+    // * as the server tells them (tdesktop's MessageReactions::change takes a `min` one's count, and its own `my`)
+    return {reactions: this.putChosenReactions(message.peerId, reactions, sending, !!reactions?.pFlags.min), own: true};
+  }
+
+  /**
+   * A message's reactions read, as it shows them, and whether that is to be shown only: while the user's own are on their
+   * way, the server's word kept apart is read instead (what the message shows has those, and stars on their way)
+   */
+  public readReactions(message: Message.message | Message.messageService) {
+    const read = (reactions: MessageReactions) => {
+      reactions = copy(reactions);
+      reactions?.recent_reactions?.forEach((reaction) => {
+        delete reaction.pFlags.unread;
+      });
+      return reactions;
+    };
+
+    const sending = this.reactionsSending.get(makeFullMid(message));
+    if(sending) {
+      sending.server = read(sending.server);
+    }
+
+    return {reactions: read((message as Message.message).reactions), local: !!sending};
+  }
+
+  /**
+   * The server's reactions with the stars as the message shows them: a tap of a reaction leaves those as they are, ones on
+   * their way among them (tdesktop's reactionsWithLocal puts its own stars over the list)
+   */
+  private withStarsShown(server: MessageReactions, shown: MessageReactions): MessageReactions {
+    const isPaid = (reactionCount: ReactionCount) => reactionCount.reaction._ === 'reactionPaid';
+    const stars = shown.results.find(isPaid);
+    if(!stars && !server?.results.some(isPaid)) {
+      return server;
+    }
+
+    return {
+      ...(server ?? {_: 'messageReactions', pFlags: shown.pFlags, results: []}),
+      results: [...(stars ? [stars] : []), ...(server?.results.filter((reactionCount) => !isPaid(reactionCount)) ?? [])],
+      top_reactors: shown.top_reactors
+    };
+  }
+
   public async sendReaction({
     message,
     reaction,
@@ -687,7 +899,8 @@ export class AppReactionsManager extends AppManager {
     onlyLocalWithUpdate,
     onlyReturn,
     sendAsPeerId,
-    count
+    count,
+    reservationId
   }: SendReactionOptions): Promise<MessageReactions> {
     if(this.appMessagesManager.isEphemeralMessage(message)) {
       return message.reactions;
@@ -728,36 +941,7 @@ export class AppReactionsManager extends AppManager {
     }
     const myPeerId = this.appPeersManager.getPeerId(myPeer);
 
-    const unsetReactionCount = (reactionCount: ReactionCount) => {
-      --reactionCount.count;
-      delete reactionCount.chosen_order;
-
-      if(reactionsEqual(reaction as Reaction, reactionCount.reaction)) {
-        reaction = undefined as Reaction;
-      }
-
-      if(!reactionCount.count) {
-        indexOfAndSplice(reactions.results, reactionCount);
-      }/*  else {
-        insertInDescendSortedArray(reactions.results, chosenReaction, 'count', chosenReactionIdx);
-      } */
-
-      if(reactions.recent_reactions) {
-        findAndSplice(
-          reactions.recent_reactions,
-          (recentReaction) => reactionsEqual(recentReaction.reaction, reactionCount.reaction) &&
-            this.appPeersManager.getPeerId(recentReaction.peer_id) === myPeerId
-        );
-      }
-
-      if(!reactions.results.length) {
-        reactions = undefined;
-      }
-    };
-
-    const canSeeList = message.reactions?.pFlags?.can_see_list ||
-      !this.appPeersManager.isBroadcast(message.peerId) ||
-      message.peerId.isUser();
+    const canSeeList = this.canSeeReactionsList(peerId, message.reactions);
     if(!message.reactions) {
       message.reactions = {
         _: 'messageReactions',
@@ -769,175 +953,100 @@ export class AppReactionsManager extends AppManager {
       };
     }
 
-    let reactions = /* onlyLocal ? message.reactions :  */copy(message.reactions);
-    const chosenReactions = reactions.results.filter((reactionCount) => reactionCount.chosen_order !== undefined && reactionCount.chosen_order >= 0);
-    chosenReactions.sort((a, b) => b.chosen_order - a.chosen_order);
-    const unsetReactions: ReactionCount[] = [];
-    const chosenReactionIdx = chosenReactions.findIndex((reactionCount) => reactionsEqual(reactionCount.reaction, reaction as Reaction));
-    if(chosenReactionIdx !== -1) unsetReactions.push(...chosenReactions.splice(chosenReactionIdx, 1));
-    unsetReactions.push(...chosenReactions.splice(limit - +(chosenReactionIdx === -1)));
-    unsetReactions.forEach((reactionCount) => {
-      chosenReactions.forEach((chosenReactionCount) => {
-        if(chosenReactionCount.chosen_order > reactionCount.chosen_order) {
-          --chosenReactionCount.chosen_order;
-        }
-      });
-
-      unsetReactionCount(reactionCount);
-    });
-
-    const chosenReactionsLength = chosenReactions.length;
-    chosenReactions.forEach((reactionCount, idx) => {
-      reactionCount.chosen_order = chosenReactionsLength - 1 - idx;
-    });
-
-    if(reaction) {
-      if(!reactions) {
-        reactions/*  = message.reactions */ = {
-          _: 'messageReactions',
-          results: [],
-          pFlags: {}
-        };
-
-        if(canSeeList) {
-          reactions.pFlags.can_see_list = true;
-        }
-      }
-
-      if(!reactions.results.length && peerId === this.appPeersManager.peerId) {
-        reactions.pFlags.reactions_as_tags = true;
-      }
-
-      let reactionCountIdx = reactions.results.findIndex((reactionCount) => reactionsEqual(reactionCount.reaction, reaction as Reaction));
-      let reactionCount = reactionCountIdx !== -1 && reactions.results[reactionCountIdx];
+    // * what the message shows before this reaction is put on it locally
+    const shownBefore = message.reactions;
+    const sendingKey: FullMid = makeFullMid(peerId, mid);
+    let reactions: MessageReactions, chosen: Reaction[];
+    if(isPaidReaction) {
+      reactions = copy(message.reactions);
+      let reactionCount = reactions.results.find((reactionCount) => reactionsEqual(reactionCount.reaction, reaction as Reaction));
       if(!reactionCount) {
-        reactionCount = {
+        reactions.results.unshift(reactionCount = {
           _: 'reactionCount',
           count: 0,
           reaction
-        };
-
-        if(isPaidReaction) {
-          reactions.results.unshift(reactionCount);
-          reactionCountIdx = 0;
-        } else {
-          reactionCountIdx = reactions.results.push(reactionCount) - 1;
-        }
+        });
       }
 
-      if(isPaidReaction) {
-        reactionCount.count += count;
-        reactionCount.chosen_order = -1;
+      reactionCount.count += count;
+      reactionCount.chosen_order = -1;
 
-        reactions.top_reactors ??= [];
-        let topReactor = findAndSplice(reactions.top_reactors, (topReactor) => topReactor.pFlags.my);
-        if(!topReactor) {
-          topReactor = {
-            _: 'messageReactor',
-            count: 0,
-            pFlags: {
-              my: true
-            }
-          };
-        }
-
-        let myPeerId = sendAsPeerId;
-        if(!myPeerId) {
-          if(topReactor.pFlags.anonymous) {
-            myPeerId = SEND_PAID_REACTION_ANONYMOUS_PEER_ID;
-          } else if(topReactor.peer_id) {
-            myPeerId = this.appPeersManager.getPeerId(topReactor.peer_id);
-          } else if(paidReactionPrivacy._ === 'paidReactionPrivacyPeer') {
-            myPeerId = this.appPeersManager.getPeerId(paidReactionPrivacy.peer);
-          } else if(paidReactionPrivacy._ === 'paidReactionPrivacyDefault') {
-            myPeerId = this.appPeersManager.peerId;
-          } else {
-            myPeerId = SEND_PAID_REACTION_ANONYMOUS_PEER_ID;
+      reactions.top_reactors ??= [];
+      let topReactor = findAndSplice(reactions.top_reactors, (topReactor) => topReactor.pFlags.my);
+      if(!topReactor) {
+        topReactor = {
+          _: 'messageReactor',
+          count: 0,
+          pFlags: {
+            my: true
           }
-        }
-
-        delete topReactor.pFlags.anonymous;
-        if(sendAsPeerId === SEND_PAID_REACTION_ANONYMOUS_PEER_ID) {
-          topReactor.pFlags.anonymous = true;
-          myPeerId = this.appPeersManager.peerId;
-        }
-
-        topReactor.peer_id = this.appPeersManager.getOutputPeer(myPeerId);
-
-        topReactor.count += count;
-        insertInDescendSortedArray(reactions.top_reactors, topReactor, 'count');
-        topReactor.pFlags.top = reactions.top_reactors.indexOf(topReactor) < 3 || undefined;
-      } else {
-        ++reactionCount.count;
-        reactionCount.chosen_order = chosenReactions.length ? chosenReactions[0].chosen_order + 1 : 0;
-        chosenReactions.unshift(reactionCount);
+        };
       }
+
+      let myPeerId = sendAsPeerId || getPaidReactionSendAsPeerId(topReactor, paidReactionPrivacy, this.appPeersManager.peerId);
+
+      delete topReactor.pFlags.anonymous;
+      if(sendAsPeerId === SEND_PAID_REACTION_ANONYMOUS_PEER_ID) {
+        topReactor.pFlags.anonymous = true;
+        myPeerId = this.appPeersManager.peerId;
+      }
+
+      topReactor.peer_id = this.appPeersManager.getOutputPeer(myPeerId);
+
+      topReactor.count += count;
+      insertInDescendSortedArray(reactions.top_reactors, topReactor, 'count');
+      topReactor.pFlags.top = reactions.top_reactors.indexOf(topReactor) < 3 || undefined;
 
       if(!reactions.recent_reactions && canSeeList) {
         reactions.recent_reactions = [];
       }
 
       if(reactions.recent_reactions) {
-        const peerReaction: MessagePeerReaction = {
+        reactions.recent_reactions.unshift({
           _: 'messagePeerReaction',
           reaction,
           peer_id: myPeer,
           pFlags: {},
           date: tsNow(true)
-        };
-
-        if(!this.appPeersManager.isMegagroup(peerId) && false) {
-          reactions.recent_reactions.push(peerReaction);
-          reactions.recent_reactions = reactions.recent_reactions.slice(-3);
-        } else {
-          reactions.recent_reactions.unshift(peerReaction);
-          reactions.recent_reactions = reactions.recent_reactions.slice(0, 3);
-        }
+        });
+        reactions.recent_reactions = reactions.recent_reactions.slice(0, 3);
       }
 
-      // insertInDescendSortedArray(reactions.results, reactionCount, 'count', reactionCountIdx);
-    }
-
-    const availableReactions = this.availableReactions;
-    if(reactions && availableReactions?.length) {
-      const indexes: Map<DocId | string, number> = new Map();
-      availableReactions.forEach((availableReaction, idx) => {
-        indexes.set(availableReaction.reaction, idx);
-      });
-
-      reactions.results.sort((a, b) => {
-        const id1 = (a.reaction as Reaction.reactionCustomEmoji).document_id || (a.reaction as Reaction.reactionEmoji).emoticon;
-        const id2 = (b.reaction as Reaction.reactionCustomEmoji).document_id || (b.reaction as Reaction.reactionEmoji).emoticon;
-        return (b.count - a.count) || ((indexes.get(id1) ?? 0) - (indexes.get(id2) ?? 0));
-      });
-
-      const paidReactionIndex = reactions.results.findIndex((reactionCount) => reactionCount.reaction._ === 'reactionPaid');
-      if(paidReactionIndex !== -1) {
-        reactions.results.unshift(reactions.results.splice(paidReactionIndex, 1)[0]);
+      this.sortReactions(reactions);
+    } else {
+      chosen = getChosenReactions(shownBefore);
+      if(!findAndSplice(chosen, (chosenReaction) => reactionsEqual(chosenReaction, reaction as Reaction))) {
+        chosen.unshift(reaction as Reaction);
       }
+
+      // * the oldest ones beyond the limit make room for a new one - and go with one taken off too, if chosen while the
+      // * limit was higher
+      chosen.splice(limit);
+
+      // * over the server's reactions as they last came: those ours sent before are put over, if on their way still
+      const sending = this.reactionsSending.get(sendingKey);
+      reactions = this.putChosenReactions(
+        peerId,
+        sending ? this.withStarsShown(sending.server, shownBefore) : shownBefore,
+        {chosen, peer: myPeer, peerId: myPeerId}
+      );
     }
 
     if(onlyReturn) {
       return reactions;
     }
 
-    // if(onlyLocal) {
-    //   message.reactions = reactions;
-    //   this.rootScope.dispatchEvent('messages_reactions', [{
-    //     message: message as Message.message,
-    //     changedResults: [],
-    //     removedResults: []
-    //   }]);
-    //   return;
-    // }
-
-    this.apiUpdatesManager.processLocalUpdate({
+    // * the post's reactions as they are shown until the server's come: these, or the ones from before them; or the
+    // * server's own, once nothing of ours is put over them (`local` off)
+    const showLocalReactions = (reactions: MessageReactions, local = true) => this.apiUpdatesManager.processLocalUpdate({
       _: 'updateMessageReactions',
       peer: (message as Message.message).peer_id,
       msg_id: (message as Message.message).id,
-      reactions: reactions,
-      local: true
+      reactions,
+      ...(local && {local})
     });
+
+    showLocalReactions(reactions);
 
     if(onlyLocalWithUpdate) {
       return;
@@ -953,7 +1062,7 @@ export class AppReactionsManager extends AppManager {
           _: 'updateMessageReactions',
           msg_id: msgId,
           peer: this.appPeersManager.getOutputPeer(peerId),
-          reactions: (editMessageUpdate.message as Message.message).reactions,
+          reactions: getUpdateReactions(editMessageUpdate),
           pts: editMessageUpdate.pts,
           pts_count: editMessageUpdate.pts_count
         };
@@ -962,7 +1071,7 @@ export class AppReactionsManager extends AppManager {
       this.apiUpdatesManager.processUpdateMessage(updates);
       if(isPaidReaction) this.apiUpdatesManager.processPaidMessageUpdate({
         paidStars: count,
-        wereStarsReserved: true
+        reservationId
       });
     };
 
@@ -974,37 +1083,103 @@ export class AppReactionsManager extends AppManager {
       const uniqueId = bigInt(currentTime).shiftLeft(32).or(randomPart);
       const randomId = uniqueId.toString();
 
+      const sending = {shownBefore};
+      this.paidReactionsSending.set(shownBefore, sending);
+      const settle = () => {
+        if(this.paidReactionsSending.get(sending.shownBefore) === sending) {
+          this.paidReactionsSending.delete(sending.shownBefore);
+        }
+      };
+
       this.apiManager.invokeApi('messages.sendPaidReaction', {
         count,
         msg_id: msgId,
         peer: this.appPeersManager.getInputPeerById(peerId),
         random_id: randomId,
         private: this.peerIdToPaidReactionPrivacy(sendAsPeerId)
-      }).then(onUpdates);
+      }).then((updates) => {
+        settle();
+        onUpdates(updates);
+      }, () => {
+        settle();
+        // * nothing was paid (tdesktop: `credits->unlock`): the stars held back are the user's again, and the post
+        // * shows the stars it really has instead of the ones put on it locally - as it was before them while nothing
+        // * else came (the server leaves a post with no reactions out of its answer), and as the server has it. More
+        // * stars of ours put on these while they were on their way go back to before both if they are refused too
+        this.apiUpdatesManager.releaseReservedStars(reservationId, count);
+        const next = this.paidReactionsSending.get(reactions);
+        if(next) {
+          this.paidReactionsSending.delete(reactions);
+          next.shownBefore = sending.shownBefore;
+          this.paidReactionsSending.set(next.shownBefore, next);
+        } else if((this.appMessagesManager.getMessageByPeer(peerId, mid) as Message.message)?.reactions === reactions) {
+          showLocalReactions(sending.shownBefore);
+        }
+
+        this.getMessagesReactions(peerId, [mid]).catch(noop);
+      });
       return;
     }
 
-    const promiseKey = [peerId, mid].join('-');
-    const promise = this.apiManager.invokeApi('messages.sendReaction', {
+    // * ours are put over whatever the server tells of the message's reactions until the last of them sent is answered
+    const sending: ReactionsSending = this.reactionsSending.get(sendingKey) ?? {server: shownBefore, requests: 0, latest: 0} as ReactionsSending;
+    const request = sending.latest + 1;
+    Object.assign(sending, {chosen, peer: myPeer, peerId: myPeerId, latest: request, accepted: false});
+    ++sending.requests;
+    this.reactionsSending.set(sendingKey, sending);
+    const settle = () => {
+      if(--sending.requests || this.reactionsSending.get(sendingKey) !== sending) {
+        return;
+      }
+
+      this.reactionsSending.delete(sendingKey);
+      // * the server has the user's last sent, which the message shows over its word and did not keep: kept now - unless
+      // * it shows stars on their way, which are not the server's yet
+      const message = sending.accepted && this.appMessagesManager.getMessageByPeer(peerId, mid) as Message.message;
+      if(message && (!message.reactions || deepEqual(this.withStarsShown(sending.server, message.reactions), sending.server))) {
+        this.appMessagesManager.setDialogToStateIfMessageIsTop(message);
+      }
+    };
+
+    this.apiManager.invokeApi('messages.sendReaction', {
       peer: this.appPeersManager.getInputPeerById(peerId),
       msg_id: msgId,
-      reaction: chosenReactions.map((reactionCount) => reactionCount.reaction).reverse()
-    }).then(onUpdates).catch((err: ApiError) => {
-      if(err.type === 'REACTION_INVALID' && this.sendReactionPromises.get(promiseKey) === promise) {
-        this.sendReaction({
-          message,
-          reaction: chosenReactions[0]?.reaction,
-          onlyLocalWithUpdate: true,
-          sendAsPeerId
+      reaction: [...chosen].reverse()
+    }).then((updates) => {
+      // * the last one sent, answered with no other on its way: the message shows the reactions as the server has them.
+      // * An earlier one's answer may come after it, older than it: the user's last sent are put over that one
+      const done = sending.latest === request && sending.requests === 1;
+      if(done) {
+        settle();
+      } else if(request < (sending.answered ?? 0)) {
+        // * an earlier one's answer, come after a later one's: what it tells is older than that
+        (updates as Updates.updates).updates?.forEach((update) => {
+          const reactions = getUpdateReactions(update);
+          if(reactions) this.staleReactions.add(reactions);
         });
+      } else {
+        sending.answered = request;
+        if(sending.latest === request) sending.accepted = true;
       }
-    }).finally(() => {
-      if(this.sendReactionPromises.get(promiseKey) === promise) {
-        this.sendReactionPromises.delete(promiseKey);
-      }
-    });
 
-    this.sendReactionPromises.set(promiseKey, promise);
+      try {
+        onUpdates(updates);
+      } finally {
+        if(!done) settle();
+      }
+    }, (err: ApiError) => {
+      // * refused, the server keeps the reactions as they were, and the message shows them so - the last of ours taken
+      // * off too, which the server keeps on. Ones the server has already are not refused
+      if(sending.latest === request && err.type !== 'MESSAGE_NOT_MODIFIED') {
+        sending.chosen = undefined;
+        // * stars on their way stay as shown, not kept as the server's until it has them
+        const shown = (this.appMessagesManager.getMessageByPeer(peerId, mid) as Message.message)?.reactions;
+        const reactions = shown ? this.withStarsShown(sending.server, shown) : sending.server;
+        showLocalReactions(reactions, !deepEqual(reactions, sending.server));
+      }
+
+      settle();
+    }).catch(noop);
   }
 
   private preloadGenericAnimations(count = 2) {

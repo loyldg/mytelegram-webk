@@ -94,6 +94,73 @@ describe('Tiptap rich-message conversion', () => {
     });
   });
 
+  test('wraps a mark that runs over several inline nodes once', () => {
+    // the server merges neighbouring equal wrappers, and an emoji alone in the first of them was
+    // lost: an edited [textBold(emoji), textBold(" A new look")] came back as textBold(" A new look")
+    const emoji = {type: 'customEmoji', attrs: {documentId: '5431456208487716895', emoji: '🎨'}};
+    const link = (href: string) => ({type: 'link', attrs: {href}});
+    const document: JSONContent = {
+      type: 'doc',
+      content: [{
+        type: 'heading',
+        attrs: {level: 2},
+        content: [
+          {...emoji, marks: [{type: 'bold'}]},
+          {type: 'text', text: ' A new look', marks: [{type: 'bold'}]}
+        ]
+      }, {
+        type: 'paragraph',
+        content: [
+          {...emoji, marks: [{type: 'bold'}, {type: 'spoiler'}]},
+          {type: 'text', text: ' hidden', marks: [{type: 'spoiler'}]},
+          {type: 'text', text: ' plain'}
+        ]
+      }, {
+        type: 'paragraph',
+        content: [
+          {...emoji, marks: [link('https://a.example')]},
+          {type: 'text', text: ' a', marks: [link('https://a.example')]},
+          {type: 'text', text: ' b', marks: [link('https://b.example')]}
+        ]
+      }]
+    };
+
+    const {blocks} = tiptapToRichMessage(document).input;
+    const customEmoji = {_: 'textCustomEmoji', document_id: '5431456208487716895', alt: '🎨'};
+    expect(findBlock(blocks, 'pageBlockHeading2')?.text).toEqual({
+      _: 'textBold',
+      text: {_: 'textConcat', texts: [customEmoji, {_: 'textPlain', text: ' A new look'}]}
+    });
+
+    const [spoiler, links] = blocks.filter((block) => block._ === 'pageBlockParagraph');
+    // the mark that runs the farthest goes outermost
+    expect((spoiler as PageBlock.pageBlockParagraph).text).toEqual({
+      _: 'textConcat',
+      texts: [{
+        _: 'textSpoiler',
+        text: {
+          _: 'textConcat',
+          texts: [{_: 'textBold', text: customEmoji}, {_: 'textPlain', text: ' hidden'}]
+        }
+      }, {_: 'textPlain', text: ' plain'}]
+    });
+    // marks of the same type with other attributes stay apart
+    expect((links as PageBlock.pageBlockParagraph).text).toEqual({
+      _: 'textConcat',
+      texts: [{
+        _: 'textUrl',
+        text: {_: 'textConcat', texts: [customEmoji, {_: 'textPlain', text: ' a'}]},
+        url: 'https://a.example',
+        webpage_id: 0
+      }, {
+        _: 'textUrl',
+        text: {_: 'textPlain', text: ' b'},
+        url: 'https://b.example',
+        webpage_id: 0
+      }]
+    });
+  });
+
   test('round-trips rich photo and video resources with an editable collage caption', () => {
     const photo = {
       _: 'photo',
@@ -785,6 +852,33 @@ describe('Tiptap rich-message conversion', () => {
     const restored = richMessageToTiptap(outputMessage([table]));
     const sent = findBlock(tiptapToRichMessage(restored).output.blocks, 'pageBlockTable');
     expect(JSON.parse(JSON.stringify(sent.pFlags))).toEqual(pFlags);
+  });
+
+  test('opens a message\'s table with cells no wider than the field lays out', () => {
+    const restored = richMessageToTiptap(outputMessage([{
+      _: 'pageBlockTable',
+      pFlags: {},
+      title: {_: 'textEmpty'},
+      rows: [{
+        _: 'pageTableRow',
+        cells: [
+          {_: 'pageTableCell', pFlags: {}, text: {_: 'textPlain', text: 'wide'}, colspan: 1000000, rowspan: 1000000},
+          {_: 'pageTableCell', pFlags: {}, text: {_: 'textPlain', text: 'cell'}, colspan: 2},
+          {_: 'pageTableCell', pFlags: {}, text: {_: 'textPlain', text: 'odd'}, colspan: 1.5, rowspan: -1}
+        ]
+      }]
+    }]));
+    const cells: Record<string, unknown>[] = [];
+    const walk = (node: JSONContent) => {
+      if(node.type === 'tableCell' || node.type === 'tableHeader') cells.push(node.attrs);
+      node.content?.forEach(walk);
+    };
+    walk(restored);
+    expect(cells).toMatchObject([
+      {colspan: 100, rowspan: 65534},
+      {colspan: 2, rowspan: 1},
+      {colspan: 1, rowspan: 1}
+    ]);
   });
 
   test('preserves table alignment and ordered and mixed checkbox list metadata', () => {

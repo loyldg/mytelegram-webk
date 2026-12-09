@@ -1,6 +1,7 @@
 import {AnimatedSuper} from '@components/animatedSuper';
 import {AnimatedCounter} from '@components/animatedCounter';
 import {setAppWindow} from '@helpers/appWindow';
+import {drawnByHand} from '@/tests/helpers/animationFrames';
 
 /*
  * A row a change leaves is taken away once its transition is over. The transition starts in the frame
@@ -8,14 +9,10 @@ import {setAppWindow} from '@helpers/appWindow';
  * holds back - so the time is counted from that frame, or the row went halfway through its fade.
  */
 
-let frames: FrameRequestCallback[];
+let draw: ReturnType<typeof drawnByHand>;
 
 beforeEach(() => {
-  frames = [];
-  vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => frames.push(callback));
-  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((handle) => {
-    frames[handle - 1] = undefined;
-  });
+  draw = drawnByHand();
   vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
 });
 
@@ -26,9 +23,7 @@ afterEach(() => {
 });
 
 function renderFrame() {
-  const callbacks = frames;
-  frames = [];
-  callbacks.forEach((callback) => callback?.(performance.now()));
+  draw(performance.now());
 }
 
 /** rows 1 and 2, rolling from 1 to 2 */

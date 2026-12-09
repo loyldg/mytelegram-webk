@@ -49,7 +49,7 @@ import {Middleware, MiddlewareHelper, getMiddleware} from '@helpers/middleware';
 import {setBadgeCount} from '@helpers/setBadgeContent';
 import createBadge from '@helpers/createBadge';
 import AppStatisticsTab from '@components/sidebarRight/tabs/statistics';
-import {ChatType} from './chatType';
+import {ChatType, isNonHistoryChatType} from './chatType';
 import {showRtmpStartStreamPopup} from '@components/rtmp/adminPopup';
 import showSendGiftPopup from '@components/popups/sendGift';
 import {openRemoveFeePopup} from '@components/chat/removeFee';
@@ -634,7 +634,7 @@ export default class ChatTopbar {
       ) && !(this.chat.type === ChatType.Logs)
     }, {
       icon: 'wallet',
-      text: 'Wallet.SendMoney',
+      text: 'WalletSendMoney',
       onClick: () => {
         const peerId = this.peerId;
         import('@components/wallet').then(({default: showWalletPopup}) => {
@@ -650,6 +650,11 @@ export default class ChatTopbar {
         (await this.managers.appUsersManager.isRegularUser(this.peerId)) &&
         isWalletAvailable(await apiManagerProxy.getAppConfig())
       )
+    }, {
+      icon: 'image',
+      text: 'SetWallpapers',
+      onClick: () => this.chat.toggleThemeChooser(),
+      verify: () => this.chat.canChooseTheme()
     }, {
       icon: 'message',
       text: 'ChannelDirectMessages.Manage',
@@ -1382,7 +1387,7 @@ export default class ChatTopbar {
     }
 
     return () => {
-      const canHaveSomeButtons = !(this.chat.type === ChatType.Pinned || this.chat.type === ChatType.Scheduled || this.chat.type === ChatType.Welcome || this.chat.type === ChatType.Static || this.chat.type === ChatType.Logs);
+      const canHaveSomeButtons = !(this.chat.type === ChatType.Pinned || isNonHistoryChatType(this.chat.type));
       const canHaveSearch = canHaveSomeButtons || this.chat.type === ChatType.Logs;
 
       if(this.btnSearch) {
@@ -1524,11 +1529,7 @@ export default class ChatTopbar {
         minusFirst: this.chat.isForum
       });
       if(count === undefined && middleware()) {
-        const historyStorage = this.chat.getHistoryStorage();
-        el.compareAndUpdate(typeof(historyStorage.count) !== 'number' ?
-          {key: 'Loading', args: undefined} :
-          {args: [historyStorage.count - (this.chat.isForum ? 1 : 0)]}
-        );
+        this.setMessagesCount(el, 'Chat.Title.Comments', this.chat.getHistoryStorage().count, this.chat.isForum);
       }
 
       titleEl = el.element;
@@ -1612,6 +1613,14 @@ export default class ChatTopbar {
     this.chat.updatePinnedFloatingHeight(reservedFloatingHeight);
   };
 
+  // * a count not known yet, or made unknown again while the history loads anew, is not a zero
+  private setMessagesCount(el: I18n.IntlElement, key: LangPackKey, count: number | null, minusFirst?: boolean) {
+    el.compareAndUpdate(typeof(count) !== 'number' ?
+      {key: 'Loading', args: undefined} :
+      {key, args: [count - (minusFirst ? 1 : 0)]}
+    );
+  }
+
   private messagesCounter({
     middleware,
     key,
@@ -1635,9 +1644,7 @@ export default class ChatTopbar {
 
       createEffect(on(
         () => [this.chat.historyStorage.count, this.chat.historyStorage.wasFetched] as const,
-        ([count]) => {
-          el.compareAndUpdate({key, args: [count - (minusFirst ? 1 : 0)]});
-        },
+        ([count]) => this.setMessagesCount(el, key, count, minusFirst),
         {defer: displayLoading ? !this.chat.historyStorage.wasFetched : true}
       ));
     });

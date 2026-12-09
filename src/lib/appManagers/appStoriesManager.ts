@@ -12,7 +12,6 @@ import makeError from '@helpers/makeError';
 import deepEqual from '@helpers/object/deepEqual';
 import safeReplaceObject from '@helpers/object/safeReplaceObject';
 import pause from '@helpers/schedulers/pause';
-import tsNow from '@helpers/tsNow';
 import {Reaction, ReportReason, StoriesAllStories, StoriesStories, StoryItem, Update, PeerStories, User, Chat, ChatFull, StoryView, StoryReaction, Message, MediaArea, StoryAlbum, StoriesStealthMode, InputPrivacyRule, RecentStory} from '@layer';
 import getPrivacyRulesDetails from '@appManagers/utils/privacy/getPrivacyRulesDetails';
 import getStoryPrivacyType from '@appManagers/utils/stories/privacyType';
@@ -29,6 +28,9 @@ import {makeStoryLink} from '@appManagers/utils/stories/storyLink';
 import canPollPeerStories, {PEER_STORIES_POLL_INTERVAL} from '@appManagers/utils/stories/canPollPeerStories';
 
 type MyStoryItem = Exclude<StoryItem, StoryItem.storyItemDeleted>;
+
+// * what stories.getStoriesByID answers for a peer whose stories are not to be had (no access any more, or none ever)
+const STORIES_NO_ACCESS_ERRORS = new Set<string>(['CHANNEL_PRIVATE', 'CHANNEL_INVALID', 'PEER_ID_INVALID', 'STORIES_NEVER_CREATED']);
 
 export type StoriesListType = 'stories' | 'archive';
 export type StoryReplyMode = 'reply' | 'boost' | 'none';
@@ -254,7 +256,8 @@ export default class AppStoriesManager extends AppManager {
   }
 
   private checkExpired() {
-    const now = tsNow(true);
+    // * a story's expire_date is the server's: compared with now by the server's clock, not this device's
+    const now = this.timeManager.getServerTime();
     let item: ExpiringItem;
     while(item = this.expiring[0]) {
       if(item.timestamp > now) {
@@ -477,7 +480,7 @@ export default class AppStoriesManager extends AppManager {
   /** an active story leaves the list when it expires (`checkExpired`) */
   private registerExpiring(peerId: PeerId, storyItem: StoryItem.storyItem | StoryItem.storyItemSkipped) {
     if(TEST_EXPIRING) {
-      storyItem.expire_date = tsNow(true) + TEST_EXPIRING;
+      storyItem.expire_date = this.timeManager.getServerTime() + TEST_EXPIRING;
     }
 
     const pos = this.expiring.findIndex((item) => item.peerId === peerId && item.id === storyItem.id);
@@ -1012,7 +1015,7 @@ export default class AppStoriesManager extends AppManager {
 
   public async togglePinnedToTop(peerId: PeerId, storyIds: StoryItem['id'][], pin: boolean) {
     const oldPins = [...this.getPeerStoriesCache(peerId).pinnedToTop.entries()].sort((a, b) => a[1] - b[1]).map(([id]) => id);
-    const newPins = pin ? oldPins.concat(storyIds) : oldPins.filter((id) => !storyIds.includes(id));
+    const newPins = pin ? oldPins.concat(storyIds.filter((id) => !oldPins.includes(id))) : oldPins.filter((id) => !storyIds.includes(id));
     const appConfig = await this.apiManager.getAppConfig();
     const limit = appConfig.stories_pinned_to_top_count_max ?? 3;
     if(newPins.length > limit) {
@@ -1892,13 +1895,20 @@ export default class AppStoriesManager extends AppManager {
         id: ids
       }, {floodMaxTimeout: Infinity});
 
-      const resolve = (storyItems: StoryItem.storyItem[]) => {
+      const resolve = (storyItems: StoryItem.storyItem[], failed?: boolean) => {
         const map: Map<typeof storyItems[0]['id'], typeof storyItems[0]> = new Map(
           storyItems.map((storyItem) => [storyItem.id, storyItem])
         );
 
         for(const id of ids) {
-          const storyItem = map.get(id);
+          // * a request that failed says nothing of the stories loaded already: they stay and are the answer, only the
+          // * others go for deleted, as in tdesktop (Stories::finalizeResolve) - a skipped one has nothing to show, one
+          // * deleted meanwhile is gone whatever put it back, and an expired one stays only if it is pinned or in the
+          // * archive (the owner's own, where expired stories are shown)
+          const loaded = failed && !cache.deleted.has(id) ? cache.storiesMap.get(id) : undefined;
+          const kept = loaded?._ === 'storyItem' &&
+            (!this.isStoryExpired(loaded) || loaded.pFlags.pinned || cache.archiveStories.includes(id)) ? loaded : undefined;
+          const storyItem = map.get(id) ?? kept;
           if(!storyItem) {
             this.handleDeletedStory(cache, id);
           }
@@ -1912,8 +1922,9 @@ export default class AppStoriesManager extends AppManager {
       promise.then((storiesStories) => {
         const storyItems = this.saveStoriesStories(storiesStories, cache, undefined, true);
         resolve(storyItems);
-      }, () => {
-        resolve([]);
+      }, (error: ApiError) => {
+        // * a peer whose stories are not to be had any more loses them all, as before
+        resolve([], !STORIES_NO_ACCESS_ERRORS.has(error?.type));
       }).then(() => {
         cache.getStoriesPromise = undefined;
         if(cache.getStoriesPromises.size) {
@@ -2272,7 +2283,7 @@ export default class AppStoriesManager extends AppManager {
   }
 
   public isStoryExpired(story: StoryItem.storyItemSkipped | StoryItem.storyItem) {
-    return story.expire_date <= tsNow(true);
+    return story.expire_date <= this.timeManager.getServerTime();
   }
 
   public hasRights(peerId: PeerId, storyId: number, right: 'send' | 'edit' | 'delete' | 'archive' | 'pin') {
@@ -2478,6 +2489,12 @@ export default class AppStoriesManager extends AppManager {
     }
 
     if(!cache.loaded) {
+      // * the active stories asked for below bring only the active ones: one held from elsewhere (the profile's, a
+      // * link's) takes the change now, as tdesktop applies it to any story it holds
+      if(cache.storiesMap.has(story.id)) {
+        this.saveStoryItems([story], cache, undefined, true);
+      }
+
       Promise.resolve(this.getPeerStories(peerId)).then((userStories) => {
         this.rootScope.dispatchEvent('stories_stories', userStories);
         // * the peer's stories weren't cached yet (e.g. their very first story), so the

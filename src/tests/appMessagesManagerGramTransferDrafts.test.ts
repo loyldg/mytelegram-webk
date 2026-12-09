@@ -10,7 +10,9 @@ import {TimeManager} from '@lib/mtproto/timeManager';
 import {AppMessagesManager, MessagesStorage} from '@appManagers/appMessagesManager';
 import {AppMessagesIdsManager} from '@appManagers/appMessagesIdsManager';
 import createHistoryStorage from '@appManagers/utils/messages/createHistoryStorage';
+import {makeFullMid} from '@appManagers/utils/messages/fullMid';
 import type {Message, MessageAction} from '@layer';
+import dispatchedEvents from '@/tests/helpers/dispatchedEvents';
 
 const SELF_ID = 999 as UserId;
 const USER_ID = 42 as UserId;
@@ -79,7 +81,7 @@ function makeManager() {
     handleReleasingMessage: vi.fn()
   });
 
-  const events = (name: string) => dispatchEvent.mock.calls.filter(([event]) => event === name).map(([, payload]) => payload);
+  const events = (name: string) => dispatchedEvents(dispatchEvent, name);
   return {manager: manager as any, storage, history, events, processLocalUpdate, invalidateSuggestion};
 }
 
@@ -202,6 +204,6 @@ describe('Gram transfer drafts in the messages manager', () => {
     context.manager.onUpdateMessageId({_: 'updateMessageID', id: 101, random_id: '111'});
 
     expect(context.storage.has(tempId)).toBe(false);
-    expect(context.manager.pendingByMessageId[101]).toBeUndefined();
+    expect(context.manager.pendingByMessageId[makeFullMid(PEER_ID, 101)]).toBeUndefined();
   });
 });

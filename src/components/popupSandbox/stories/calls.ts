@@ -10,11 +10,13 @@
  * Popup modules are imported inside `open()` — see the note in `confirmations.ts`.
  */
 
+import noop from '@helpers/noop';
 import rootScope from '@lib/rootScope';
 import apiManagerProxy from '@lib/apiManagerProxy';
 import CALL_STATE from '@lib/calls/callState';
 import type {GroupCall, GroupCallParticipant, GroupCallParticipantVideo} from '@layer';
 import type {GroupCallId} from '@appManagers/appGroupCallsManager';
+import type {GroupCallPendingInvitesSnapshot} from '@lib/calls/pendingInvites';
 import {defineStories, PopupStory} from '../registry';
 import type {PopupStoryContext} from '../context';
 import {videoChatUsers} from '../fixtures';
@@ -109,8 +111,34 @@ type GroupCallStoryOptions = {
    * An end-to-end encrypted conference: `verified` with the call's key emoji, `syncing` while the
    * participants still agree on the key.
    */
-  conference?: 'verified' | 'syncing'
+  conference?: 'verified' | 'syncing',
+  /** Two people invited and not in it yet, after everyone who is: one it is calling, one invited. */
+  pendingInvites?: boolean,
+  /**
+   * The connection was lost: the conference stays on the screen, connecting, while it is rejoined —
+   * `unlisted`, lost before the server had listed us in it.
+   */
+  rejoining?: true | 'unlisted'
 };
+
+/** What the store answers for a call nobody was invited to: no rows, as a fresh call has none. */
+function sandboxNoPendingInvites(groupCallId: GroupCallId): GroupCallPendingInvitesSnapshot {
+  return {groupCallId, revision: 0, invites: []};
+}
+
+/** The invitations a call reports when the story asks for them, as the store answers them. */
+function sandboxPendingInvites(): GroupCallPendingInvitesSnapshot {
+  const [calling, invited] = videoChatUsers.slice(-2).map((user) => user.id.toPeerId(false));
+  return {
+    groupCallId: sandboxGroupCall.id,
+    revision: 1,
+    // a conference's carry their invitation messages: Stop calling and Discard invite are offered
+    invites: [
+      {peerId: calling, calling: true, outgoingMessageIds: [1]},
+      {peerId: invited, calling: false, outgoingMessageIds: [2]}
+    ]
+  };
+}
 
 type GroupCallRosterRow = {
   peerId: PeerId,
@@ -211,14 +239,19 @@ type CallStoryOptions = {
   isOutgoing?: boolean,
   /** Seconds the call has been up. Only a connected call prints a timer. */
   duration?: number,
-  /** Show the emoji fingerprint, as a call that got past the key exchange does. */
-  fingerprint?: boolean,
+  /**
+   * Show the emoji fingerprint, as a call that got past the key exchange does; `'pending'` while
+   * its emoji are still being worked out.
+   */
+  fingerprint?: boolean | 'pending',
   /** Give the call live audio, and a moving canvas for the two video tiles. */
   media?: 'none' | 'audio' | 'video',
   /** Reception, 0..4, as the engine's stats would report it. */
   signalBars?: number,
   /** The other side says its battery is about to run out. */
-  remoteLowBattery?: boolean
+  remoteLowBattery?: boolean,
+  /** The server lets the call become a conference: Add People is offered. */
+  conferenceSupported?: boolean
 };
 
 /** A 1-on-1 call, freshly constructed: no signaling, no media, no server-side call behind it. */
@@ -247,8 +280,10 @@ async function openCall(options: CallStoryOptions) {
    * the one sandbox-only shortcut here, kept to this single spot.
    */
   const seed = instance as any;
-  if(options.fingerprint) seed.emojisFingerprint = FINGERPRINT;
+  if(options.fingerprint === 'pending') seed.getEmojisFingerprintPromise = new Promise(() => {});
+  else if(options.fingerprint) seed.emojisFingerprint = FINGERPRINT;
   if(media) seed.p2p = {streams: media.streams};
+  if(options.conferenceSupported) seed.call = {_: 'phoneCall', pFlags: {conference_supported: true}};
   if(options.duration) instance.connectedAt = performance.now() - options.duration * 1000;
   instance.signalBars = options.signalBars;
 
@@ -294,7 +329,8 @@ function groupCallStory(id: string, title: string, options: GroupCallStoryOption
           getGroupCall: () => sandboxGroupCall,
           getGroupCallFull: () => sandboxGroupCall,
           // what "Share Link" and the invite picker hand out
-          exportGroupCallInvite: () => 'https://t.me/call/sandbox-video-chat'
+          exportGroupCallInvite: () => 'https://t.me/call/sandbox-video-chat',
+          getPendingInvites: options.pendingInvites ? sandboxPendingInvites : sandboxNoPendingInvites
         }
       };
     },
@@ -331,7 +367,7 @@ function groupCallStory(id: string, title: string, options: GroupCallStoryOption
         } as any
       });
       instance.groupCall = sandboxGroupCall;
-      instance.participant = roster.self;
+      if(options.rejoining !== 'unlisted') instance.participant = roster.self;
       instance.joined = true;
       if(options.conference) {
         // No encryption worker either: the panel only asks whether there is one, and reads the key
@@ -340,6 +376,11 @@ function groupCallStory(id: string, title: string, options: GroupCallStoryOption
         if(options.conference === 'verified') {
           instance.e2eStatus = {verification: {emojiHash: Uint8Array.from({length: 32}, (_, i) => i * 37 + 11)}} as any;
         }
+      }
+      if(options.rejoining) {
+        // what recoverConference does to the call it rejoins: its transport closed, the call held
+        instance.holdForConferenceRejoin({onEnd: noop, onMediaChange: noop});
+        (instance.connections.main.connection as {iceConnectionState: string}).iceConnectionState = 'closed';
       }
       // No SFU to renegotiate with: a roster push only moves pins, the way the real one does. The
       // controller, which routes those pushes to the instance, is only set up by a signed-in app.
@@ -465,7 +506,34 @@ defineStories('Calls', [
       duration: 125,
       fingerprint: true,
       media: 'audio',
-      signalBars: 3
+      signalBars: 3,
+      conferenceSupported: true
+    })
+  },
+  {
+    // The key's pill in the header: a click opens it into a card over the panel.
+    id: 'call/encryptionKey',
+    title: 'Encryption key',
+    open: (ctx) => openCall({
+      peerId: ctx.peer('private'),
+      isOutgoing: true,
+      state: CALL_STATE.CONNECTED,
+      duration: 42,
+      fingerprint: true,
+      media: 'audio',
+      signalBars: 4
+    })
+  },
+  {
+    // Its emoji still being worked out: the reels spin (pending dots at reduced animations).
+    id: 'call/encryptionKeyPending',
+    title: 'Encryption key — on its way',
+    open: (ctx) => openCall({
+      peerId: ctx.peer('private'),
+      isOutgoing: true,
+      state: CALL_STATE.CONNECTING,
+      fingerprint: 'pending',
+      media: 'audio'
     })
   },
   {
@@ -567,12 +635,60 @@ defineStories('Calls', [
       showCallLinkPopup({link: 'https://t.me/call/sandbox-call-link', callId: '1', canManage: true});
     }
   },
+  {
+    // A video chat's link as its admin shares it (tdesktop's ShareInviteLinkBox): "can speak" ticked
+    // at first, the copy button naming the link it copies.
+    id: 'call/inviteLinkSpeaker',
+    title: 'Video chat link — speaker or listener',
+    open: async() => {
+      const {default: showGroupCallInviteLinkBox} = await import('@components/call/inviteLinkBox');
+      showGroupCallInviteLinkBox({
+        listener: 'https://t.me/sandbox_chat?videochat=listener',
+        speaker: 'https://t.me/sandbox_chat?videochat=speaker'
+      });
+    }
+  },
   groupCallStory('call/groupCall', 'Video chat'),
   groupCallStory('call/groupCallVideos', 'Video chat — five cameras', {videos: 4, selfVideo: true}),
   groupCallStory('call/groupCallCrowd', 'Video chat — nine cameras', {videos: 8, selfVideo: true}),
   groupCallStory('call/groupCallScreencast', 'Video chat — a pinned screencast', {videos: 2, presentation: true}),
   groupCallStory('call/conference', 'Conference — the encryption key', {videos: 1, conference: 'verified'}),
   groupCallStory('call/conferenceSyncing', 'Conference — agreeing on the key', {conference: 'syncing'}),
+  groupCallStory('call/conferenceRejoining', 'Conference — rejoining after the connection was lost', {conference: 'verified', rejoining: true}),
+  groupCallStory('call/conferenceRejoiningUnlisted', 'Conference — rejoining before it was listed', {conference: 'verified', rejoining: 'unlisted'}),
+  groupCallStory('call/groupCallInvited', 'Video chat — calling and invited', {pendingInvites: true}),
+  groupCallStory('call/conferenceInvited', 'Conference — calling and invited', {conference: 'verified', pendingInvites: true}),
+  {
+    // Inviting someone into a video chat who is not in its group (tdesktop's lng_group_call_add_to_group_*)
+    id: 'call/videoChatAddToGroup',
+    title: 'Video chat invite — add a non-member to the group',
+    open: async(ctx) => {
+      const {confirmAddingNonMembers} = await import('@components/groupCall/pickVideoChatInvitees');
+      void confirmAddingNonMembers({
+        chatId: ctx.peer('group').toChatId(),
+        pickedCount: 2,
+        nonMembers: [ctx.peer('private')],
+        isLive: () => true,
+        // nothing is added from the sandbox
+        onAdd: async() => {}
+      });
+    }
+  },
+  {
+    // The same, for several people of whom some are members
+    id: 'call/videoChatAddToGroupSome',
+    title: 'Video chat invite — add some non-members to the group',
+    open: async(ctx) => {
+      const {confirmAddingNonMembers} = await import('@components/groupCall/pickVideoChatInvitees');
+      void confirmAddingNonMembers({
+        chatId: ctx.peer('group').toChatId(),
+        pickedCount: 3,
+        nonMembers: [ctx.peer('private'), ctx.peer('bot')],
+        isLive: () => true,
+        onAdd: async() => {}
+      });
+    }
+  },
   {
     /*
      * The in-call sheet, in its 1-on-1 shape (the group-call one adds "Mute new participants" and
@@ -603,20 +719,43 @@ defineStories('Calls', [
     title: 'Video chat settings — admin',
     managers: (ctx) => ({
       appGroupCallsManager: {
-        getGroupCallJoinAs: () => ({peerIds: [ctx.peer('self'), ctx.peer('channel')], defaultPeerId: ctx.peer('self')})
+        getGroupCallJoinAs: () => ({peerIds: [ctx.peer('self'), ctx.peer('channel')], defaultPeerId: ctx.peer('self')}),
+        getPendingInvites: sandboxNoPendingInvites,
+        // * "Share Invite Link" of the public supergroup's current call: its speaker and listener links
+        exportGroupCallInvite: (_id: GroupCallId, canSelfUnmute?: boolean) => canSelfUnmute ?
+          'https://t.me/sandbox_supergroup?videochat=speaker' :
+          'https://t.me/sandbox_supergroup?videochat=listener'
       },
-      appChatsManager: {isBroadcast: () => false}
+      appChatsManager: {
+        isBroadcast: () => false,
+        getChat: (chatId: ChatId) => apiManagerProxy.getChat(chatId),
+        hasRights: () => true
+      },
+      // * "Share Invite Link" reads the chat's current call and its invite link
+      appProfileManager: {
+        getCachedFullChat: () => ({
+          _: 'channelFull',
+          call: {_: 'inputGroupCall', id: 'sandbox-video-chat-settings', access_hash: 0},
+          exported_invite: {_: 'chatInviteExported', link: 'https://t.me/+sandbox-invite', pFlags: {}}
+        })
+      }
     }),
     open: async(ctx) => {
-      const [instance, {default: showCallSettingsPopup}] = await Promise.all([
+      const [instance, {default: showCallSettingsPopup}, {default: groupCallsController}] = await Promise.all([
         bareGroupCall(ctx, 'sandbox-video-chat-settings'),
-        import('@components/call/settingsPopup')
+        import('@components/call/settingsPopup'),
+        import('@lib/calls/groupCallsController')
       ]);
 
+      // * the call in progress: the sheet's rows act only for that one
+      groupCallsController.setCurrentGroupCall(instance);
       showCallSettingsPopup({mode: 'groupCall', instance, canManage: true});
 
       // * no transport to stop: what goes is its hidden player and its hold on the tab (hasCallInTab)
-      return () => instance.cleanup();
+      return () => {
+        groupCallsController.setCurrentGroupCall(undefined);
+        instance.cleanup();
+      };
     }
   },
   {
@@ -624,6 +763,7 @@ defineStories('Calls', [
     id: 'call/editGroupCallTitle',
     fixtureOnly: true,
     title: 'Edit video chat title',
+    managers: () => ({appGroupCallsManager: {getPendingInvites: sandboxNoPendingInvites}}),
     open: async(ctx) => {
       const [instance, {default: editGroupCallTitle}] = await Promise.all([
         bareGroupCall(ctx, 'sandbox-video-chat-title'),
@@ -649,6 +789,32 @@ defineStories('Calls', [
         isBroadcast: false,
         myId
       });
+    }
+  },
+  {
+    // A link to a chat's running video chat joins only once asked (tdesktop's JoinWithConfirm).
+    id: 'call/joinFromLink',
+    title: 'Join a video chat from a link',
+    open: async(ctx) => {
+      const {showGroupCallJoinConfirmation} = await import('@components/groupCall/joinAs');
+      void showGroupCallJoinConfirmation({peerId: ctx.peer('supergroup'), isBroadcast: false});
+    }
+  },
+  {
+    // A call with a title of its own is named by it, not by the chat (tdesktop CreateOrJoinConfirmation)
+    id: 'call/joinTitledFromLink',
+    title: 'Join a video chat with a title from a link',
+    open: async(ctx) => {
+      const {showGroupCallJoinConfirmation} = await import('@components/groupCall/joinAs');
+      void showGroupCallJoinConfirmation({peerId: ctx.peer('supergroup'), isBroadcast: false, callTitle: 'Weekly sync 🗓'});
+    }
+  },
+  {
+    id: 'call/joinLiveStreamFromLink',
+    title: 'Join a live stream from a link',
+    open: async(ctx) => {
+      const {showGroupCallJoinConfirmation} = await import('@components/groupCall/joinAs');
+      void showGroupCallJoinConfirmation({peerId: ctx.peer('channel'), isBroadcast: true});
     }
   }
 ]);

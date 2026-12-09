@@ -8,6 +8,7 @@ import buttonKeyDown from '@helpers/solid/buttonKeyDown';
 import LazyLoadQueue from '@components/lazyLoadQueue';
 import SuperStickerRenderer from '@components/emoticonsDropdown/tabs/SuperStickerRenderer';
 import rootScope from '@lib/rootScope';
+import type {ReadingManagers} from '@lib/managers';
 
 import styles from '@components/stargifts/stargiftsGrid.module.scss';
 import classNames from '@helpers/string/classNames';
@@ -27,13 +28,13 @@ import {numberThousandSplitterForStars} from '@helpers/number/numberThousandSpli
 import {StaticCheckbox} from '@components/staticCheckbox';
 import CheckboxFieldTsx from '@components/checkboxFieldTsx';
 import Modes from '@config/modes';
-import tsNow from '@helpers/tsNow';
 import {openStarGiftWear} from '@components/popups/starGiftWear';
 import createSubmenuTrigger from '@components/createSubmenuTrigger';
 import {ButtonMenuItemOptions, ButtonMenuItemOptionsVerifiable, ButtonMenuSync} from '@components/buttonMenu';
 import CheckboxField from '@components/checkboxField';
 import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import {getServerTime} from '@stores/serverTime';
 
 function StarGiftGridItem(props: {
   item: MyStarGift,
@@ -181,7 +182,7 @@ function StarGiftGridItem(props: {
   const ariaLabel = () => props.item.raw.title || I18n.format('StarGiftTitle', true);
   const isPinned = () => props.item.saved?.pFlags.pinned_to_top;
   const isPremium = () => props.view === 'list' && props.item.raw._ === 'starGift' && props.item.raw.pFlags.require_premium && props.item.raw.availability_remains > 0;
-  const isLocked = () => props.view === 'list' && props.item.raw._ === 'starGift' && props.item.raw.locked_until_date > tsNow(true);
+  const isLocked = () => props.view === 'list' && props.item.raw._ === 'starGift' && props.item.raw.locked_until_date > getServerTime();
 
   return (
     <div
@@ -356,6 +357,40 @@ function StarGiftGridItem(props: {
   );
 }
 
+/**
+ * The stickers of a grid of gifts, drawn as they come into the scrolled view (and still unless `autoplay`), and gone
+ * with the owner. `scrollParent` must be in the document: make it in `onMount`, or after the scroller's own ref.
+ */
+export function createStarGiftsRenderer(options: {
+  managers?: ReadingManagers,
+  scrollParent: HTMLElement,
+  autoplay?: boolean,
+  playOnHover?: boolean
+}) {
+  const lazyLoadQueue = new LazyLoadQueue();
+  const renderer = new SuperStickerRenderer({
+    regularLazyLoadQueue: lazyLoadQueue,
+    group: 'none',
+    managers: options.managers ?? rootScope.managers,
+    intersectionObserverInit: {root: options.scrollParent},
+    visibleRenderOptions: {
+      loop: false,
+      play: options.autoplay ?? true,
+      width: 120,
+      height: 120
+    },
+    withLock: false,
+    playOnHover: options.playOnHover
+  });
+
+  onCleanup(() => {
+    renderer.destroy();
+    lazyLoadQueue.clear();
+  });
+
+  return renderer;
+}
+
 export function StarGiftsGrid(props: {
   class?: string
   items: MyStarGift[],
@@ -368,25 +403,10 @@ export function StarGiftsGrid(props: {
   profileCollections?: StarGiftCollection[]
   scrollParent: HTMLElement
 }) {
-  const lazyLoadQueue = new LazyLoadQueue();
-  const stickerRenderer = new SuperStickerRenderer({
-    regularLazyLoadQueue: lazyLoadQueue,
-    group: 'none',
-    managers: rootScope.managers,
-    intersectionObserverInit: {root: props.scrollParent},
-    visibleRenderOptions: {
-      loop: false,
-      play: props.autoplay ?? true,
-      width: 120,
-      height: 120
-    },
-    withLock: false,
+  const stickerRenderer = createStarGiftsRenderer({
+    scrollParent: props.scrollParent,
+    autoplay: props.autoplay,
     playOnHover: true
-  });
-
-  onCleanup(() => {
-    stickerRenderer.destroy();
-    lazyLoadQueue.clear();
   });
 
   return (

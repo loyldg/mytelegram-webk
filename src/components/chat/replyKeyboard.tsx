@@ -24,7 +24,8 @@ import {I18n} from '@lib/langPack';
 import Modes from '@config/modes';
 import liteMode from '@helpers/liteMode';
 import noop from '@helpers/noop';
-import {EASING_Y} from '@components/chat/bubbleShape';
+import {KEYBOARD_DURATION} from '@components/chat/keyboardTiming';
+import {canSlideComposer, slideComposer} from '@components/chat/composerSlide';
 import mediaSizes, {ScreenSize} from '@helpers/mediaSizes';
 import {APP_TABS, LEFT_COLUMN_ACTIVE_CLASSNAME, RIGHT_COLUMN_ACTIVE_CLASSNAME} from '@lib/appColumns';
 import overlayCounter from '@helpers/overlayCounter';
@@ -32,8 +33,8 @@ import contextMenuController from '@helpers/contextMenuController';
 
 let keyboardId = 0;
 // * Android's keyboard time (AdjustPanLayoutHelper.keyboardDuration), in its curve (`EASING_Y`)
-const DURATION = 250;
-const FADE_IN = 200;
+export {KEYBOARD_DURATION} from '@components/chat/keyboardTiming';
+export const KEYBOARD_FADE_IN = 200;
 
 /**
  * A bot's keyboard, laid out under the message field like the inline keyboard under a bubble. The
@@ -425,39 +426,43 @@ export default class ReplyKeyboard extends EventListenerBase<{
    */
   private setHeight(height: number, animate = true) {
     const was = this.height;
-    if(was === height) {
+    // * coming in the emoji panel's place, the field goes from where the panel had it (`takeOverRoom`)
+    const from = was || this.handedRoom;
+    this.handedRoom = 0;
+    if(was === height && from === height) {
       if(!height) this.element.classList.remove('is-shown');
       return;
     }
 
     this.height = height;
     const composer = this.chatInput.chatInput;
-    const motion = animate &&
-      liteMode.isAvailable('motion') &&
-      composer.isConnected &&
-      composer.ownerDocument.visibilityState !== 'hidden';
-    this.chatInput.chat.setChatInputKeyboardHeight(height, motion ? DURATION : undefined);
+    const motion = animate && canSlideComposer(composer);
+    this.chatInput.chat.setChatInputKeyboardHeight(height, motion ? KEYBOARD_DURATION : undefined);
 
     // * opened or closed at once, or its height changed as it stood (another keyboard came)
-    if(!motion || (was && height)) {
+    if(!motion || (was && height) || from === height) {
       if(!height) this.element.classList.remove('is-shown');
       else if(!was && animate && liteMode.isAvailable('animations')) {
-        this.element.animate([{opacity: 0}, {opacity: 1}], {duration: FADE_IN});
+        this.element.animate([{opacity: 0}, {opacity: 1}], {duration: KEYBOARD_FADE_IN});
       }
 
       return;
     }
 
-    const distance = height || was;
-    const animation = this.slide = composer.animate(
-      height ?
-        [{translate: `0 ${distance}px`}, {translate: '0 0'}] :
-        [{translate: '0 0'}, {translate: `0 ${distance}px`}],
-      {duration: DURATION, easing: EASING_Y, fill: 'forwards'}
-    );
+    const animation = this.slide = height ?
+      slideComposer(composer, height - from, 0) :
+      slideComposer(composer, 0, was);
     animation.finished.then(() => {
       if(this.slide === animation) this.settle();
     }, noop);
+  }
+
+  // * the room under the field it takes over as it opens, from the emoji panel that stood there
+  private handedRoom = 0;
+
+  /** It opens in the place of the emoji panel under the field, which goes at once: it goes on from where the panel was */
+  public takeOverRoom() {
+    this.handedRoom = this.chatInput.chat.handOverChatInputRoom('keyboard');
   }
 
   // * the way the field goes, over: down, the keyboard goes away under it as the field takes its place
@@ -511,7 +516,7 @@ export default class ReplyKeyboard extends EventListenerBase<{
       !chatInput.replyToMsgId &&
       !chatInput.editMsgId
     ) {
-      chatInput.initMessageReply({replyToMsgId: replyMarkup.mid});
+      chatInput.initMessageReply({replyToMsgId: replyMarkup.mid}, true);
     }
   }
 
