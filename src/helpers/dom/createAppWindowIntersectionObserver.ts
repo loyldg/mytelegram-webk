@@ -2,12 +2,7 @@ import {getAppWindow, onAppWindowChange} from '@helpers/appWindow';
 
 export type AppWindowIntersectionObserver = ReturnType<typeof createAppWindowIntersectionObserver>;
 
-/**
- * An IntersectionObserver of the viewport that follows the app: the viewport an observer looks at is
- * the one of the realm that made it, and the whole app moves into a Document PiP window and back
- * (`@helpers/appWindow`), so on every move it is made anew there and given everything observed.
- * Made at the first `observe`; where there is no IntersectionObserver (jsdom) nothing is observed.
- */
+/** An IntersectionObserver that follows the app across Document PiP moves (an observer's viewport is its realm's): re-made there on every move and given everything observed. Made at the first `observe`; with no IntersectionObserver (jsdom) nothing is observed. */
 export default function createAppWindowIntersectionObserver(
   callback: IntersectionObserverCallback,
   options?: IntersectionObserverInit
@@ -22,6 +17,12 @@ export default function createAppWindowIntersectionObserver(
     const made: IntersectionObserver = observer = new IO((entries, self) => observer === made && callback(entries, self), options);
   };
 
+  const rebuild = () => {
+    observer.disconnect();
+    create();
+    observed.forEach((element) => observer.observe(element));
+  };
+
   return {
     observe(element: Element) {
       if(typeof(IntersectionObserver) === 'undefined') {
@@ -30,11 +31,7 @@ export default function createAppWindowIntersectionObserver(
 
       if(!observer) {
         create();
-        stopFollowing = onAppWindowChange(() => {
-          observer.disconnect();
-          create();
-          observed.forEach((element) => observer.observe(element));
-        });
+        stopFollowing = onAppWindowChange(rebuild);
       }
 
       observed.add(element);
@@ -44,6 +41,11 @@ export default function createAppWindowIntersectionObserver(
     unobserve(element: Element) {
       observed.delete(element);
       observer?.unobserve(element);
+    },
+
+    setOptions(next: IntersectionObserverInit) {
+      options = next;
+      if(observer) rebuild();
     },
 
     disconnect() {

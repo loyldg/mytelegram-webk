@@ -8,7 +8,6 @@ import confirmationPopup from '@components/confirmationPopup';
 import {ButtonMenuItemOptionsVerifiable} from '@components/buttonMenu';
 import overlayAvatarVideoOnMover from '@components/mediaViewer/avatarVideo';
 import {i18n} from '@lib/langPack';
-import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
 import {getPeerProfilePhotoActions, reportProfilePhoto, setMainProfilePhoto} from '@components/mediaViewer/profilePhotoActions';
 import noop from '@helpers/noop';
@@ -28,9 +27,6 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
     this.peerId = peerId;
     this.fallbackPhotoId = fallbackPhotoId;
 
-    // The avatar viewer's date line also shows "X of Y" (a regular photo) or
-    // "Public Photo" (the fallback) before the date. The total count arrives
-    // after the first page loads, so refresh the prefix on every load too.
     const baseOnLoadedMore = this.listLoader.onLoadedMore;
     this.listLoader.onLoadedMore = () => {
       baseOnLoadedMore?.();
@@ -65,8 +61,6 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
       verify: () => this.getCanDelete()
     }], [btnMenuSetMain, btnMenuReport]);
 
-    // * constructing html end
-
     this.setListeners();
   }
 
@@ -80,7 +74,6 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
       return this.managers.appChatsManager.hasRights(this.peerId.toChatId(), 'change_info');
     }
 
-    // Own bot — its avatar is editable (and removable) by the owner.
     const user = await this.managers.appUsersManager.getUser(this.peerId.toUserId());
     return !!(user?.pFlags?.bot && user.pFlags.bot_can_edit);
   }
@@ -104,7 +97,7 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
   onDownloadClick = () => {
     appDownloadManager.downloadToDisc({
       media: this.target.photo,
-      queueId: hotReloadGuard.appImManager.chat.bubbles.lazyLoadQueue.queueId
+      queueId: this.getDownloadQueueId()
     });
   };
 
@@ -127,7 +120,7 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
 
     if(peerId === rootScope.myId) {
       await managers.appProfileManager.deletePhotos([photoId as string]);
-    } else if(peerId.isUser()) { // own bot, see computeCanDelete
+    } else if(peerId.isUser()) {
       await managers.appProfileManager.clearBotProfilePhoto(peerId.toUserId());
     } else {
       await managers.appChatsManager.editPhoto(peerId.toChatId());
@@ -137,7 +130,6 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
     this.close();
   };
 
-  // * the slide their menu was opened on (`getMenuTarget`)
   onSetMainClick = async() => {
     const target = this.getMenuTarget();
     if(!target) return;
@@ -168,9 +160,7 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
   }) {
     if(this.setMoverPromise) return this.setMoverPromise;
 
-    // * the step holds the viewer from its start till its move does: one asked meanwhile is refused before the list is
-    // * paged (the arrows page only with no move under way), or the list and the slide part, and Delete and Set as
-    // * Main act on a photo that is not shown. Let go of for the move itself, which the base refuses while held
+    // held from its start till its move does, or a step asked meanwhile pages the list from under Delete / Set as Main; let go of for the move itself, which the base refuses while held
     const fetching = Promise.all([
       cachedPhoto || this.managers.appPhotosManager.getPhoto(photoId),
       this.getCanDelete()
@@ -188,7 +178,6 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
     this.photoActions = getPeerProfilePhotoActions({
       peerId: this.peerId,
       photoId: photo.id,
-      // * a chat's photo goes away, as it changes, by the right to change its info
       canChangeInfo: canDelete,
       fallbackPhotoId: this.fallbackPhotoId
     });
@@ -199,11 +188,7 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
       timestamp: photo.date,
       fromId: this.peerId,
       fromRight,
-      // The profile-avatars carousel lazy-loads its avatar nodes, so a node we
-      // navigate to often has no <img>/<canvas> to morph from. Passing such an
-      // empty element leaves the incoming slide blank until the animation ends
-      // ("appears from emptiness"). Fall back to the container in that case so
-      // the viewer's own (cached) thumbnail fills the slide.
+      // the carousel lazy-loads its avatar nodes: one with no <img>/<canvas> would leave the incoming slide blank, so fall back to the container
       target: target?.querySelector('img, canvas, video') ? target : undefined,
       reverse: false,
       prevTargets,
@@ -219,13 +204,10 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
     this.target.photoId = photo.id;
     this.target.photo = photo;
 
-    // Animated profile photo — overlay a looping muted video on top of the
-    // static image once the open/move animation has settled.
     this.videoAvatarCleanup?.();
     this.videoAvatarCleanup = undefined;
     if((photo as Photo.photo).video_sizes?.length) {
       Promise.resolve(ret).then(() => {
-        // Bail if the viewer navigated to a different photo while opening.
         if(this.target?.photoId !== photo.id || !this.content.mover) return;
         this.videoAvatarCleanup = overlayAvatarVideoOnMover(this.content.mover, photo as Photo.photo);
       });
@@ -234,10 +216,7 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
     return ret;
   }
 
-  /**
-   * Holds the viewer as a move does (`setMoverPromise`, which the arrows wait on) while `promise` is on its way: what it
-   * returns lets go of it, unless something else has taken it since (a close, the base's own move)
-   */
+  /** Holds the viewer as a move does (`setMoverPromise`) while `promise` is on its way; what it returns lets go, unless something else took the hold since */
   private holdWhile(promise: Promise<unknown>) {
     const hold = this.setMoverPromise = promise.then(noop, noop);
     return () => {
@@ -251,7 +230,6 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
     });
   }
 
-  // The date line reads "<X of Y / Public Photo> • <date>"; re-applied on navigation and once the count loads.
   private applyDateExtra() {
     this.setDateExtra(this.getDateExtraContent());
   }
@@ -259,7 +237,6 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
   private getDateExtraContent(): HTMLElement | undefined {
     const photoId = this.target?.photoId;
 
-    // The public (fallback) photo is labelled, not numbered.
     if(this.fallbackPhotoId && photoId && photoId === this.fallbackPhotoId) {
       return i18n('MediaViewer.ProfilePublicPhoto');
     }
@@ -267,8 +244,7 @@ export default class AppMediaViewerAvatar extends AppMediaViewerBase<'', 'delete
     const index = this.listLoader.index; // 0-based; -1 until the count is known
     const count = this.listLoader.count;
     if(count !== undefined && index >= 0) {
-      // The fallback takes one slot in count but is shown as a label, so exclude
-      // it from the "of N" total.
+      // the fallback takes one slot in count but is shown as a label
       const total = this.fallbackPhotoId ? count - 1 : count;
       if(total > 1) return i18n('Of', [index + 1, total]);
     }

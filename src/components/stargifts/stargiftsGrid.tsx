@@ -23,12 +23,14 @@ import {showSharingPicker2Popup} from '@components/popups/pickUser';
 import {StarGift, StarGiftCollection} from '@layer';
 import {copyTextToClipboard} from '@helpers/clipboard';
 import {toastNew} from '@components/toast';
+import toastError from '@components/toastError';
 import transferStarGift from '@components/popups/transferStarGift';
 import {numberThousandSplitterForStars} from '@helpers/number/numberThousandSplitter';
 import {StaticCheckbox} from '@components/staticCheckbox';
 import CheckboxFieldTsx from '@components/checkboxFieldTsx';
 import Modes from '@config/modes';
 import {openStarGiftWear} from '@components/popups/starGiftWear';
+import {giftPinMenuButtons} from '@components/stargifts/giftPinMenuButtons';
 import createSubmenuTrigger from '@components/createSubmenuTrigger';
 import {ButtonMenuItemOptions, ButtonMenuItemOptionsVerifiable, ButtonMenuSync} from '@components/buttonMenu';
 import CheckboxField from '@components/checkboxField';
@@ -73,14 +75,11 @@ function StarGiftGridItem(props: {
             });
           }
         },
-        {
-          icon: saved?.pFlags.pinned_to_top ? 'unpin' : 'pin',
-          text: saved?.pFlags.pinned_to_top ? 'StarGiftUnpin' : 'StarGiftPin',
-          verify: () => isEditableUniqueGift,
-          onClick: () => {
-            rootScope.managers.appGiftsManager.togglePinnedGift(input, profilePeerId);
-          }
-        },
+        ...giftPinMenuButtons(() => !!saved?.pFlags.pinned_to_top, () => isEditableUniqueGift, (pinned) => {
+          const managers = bindManagersToSession(rootScope.managers);
+          managers.appGiftsManager.togglePinnedGift(input, profilePeerId, pinned)
+          .catch((err) => toastError(err as ApiError, 'pin gift error', managers));
+        }),
         {
           icon: 'link',
           text: 'CopyLink',
@@ -259,10 +258,6 @@ function StarGiftGridItem(props: {
 
       {props.view === 'list' && props.item.raw._ === 'starGift' && (
         <div class={/* @once */ styles.itemPrice}>
-          {/* todo: huge performance hit */}
-          {/* {props.view === 'list' && (
-            <Sparkles mode='button' isDiv />
-          )} */}
           <StarsStar />
           <span dir="ltr">{
             props.item.isResale && props.item.raw.resell_min_stars ?

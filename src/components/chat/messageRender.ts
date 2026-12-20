@@ -58,7 +58,6 @@ const makeScheduleRepeatPeriod = (period: number) => {
   return span;
 };
 
-// * a word beside the message's time: "edited", "updated", "imported"
 const makeTimeBadge = (className: string, key: LangPackKey) => {
   const badge = document.createElement('i');
   badge.classList.add(className, 'time-part');
@@ -68,17 +67,10 @@ const makeTimeBadge = (className: string, key: LangPackKey) => {
 
 const makeEdited = () => makeTimeBadge('time-edited', 'EditedMessage');
 
-// * a message of an imported history says so: its author and date are whatever the uploaded file says (tdesktop's
-// * `lng_imported` beside the time, Android's `ImportedMessage`)
 const makeImported = () => makeTimeBadge('time-imported', 'ImportedMessage');
 
-// layer 229: an ordinary message an ephemeral one is standing in for says "updated" where an
-// edited one would say "edited" (tdesktop's `Data::Flag::Updated`).
 const makeUpdated = () => makeTimeBadge('time-edited', 'Ephemeral.Updated');
 
-// * when the `message_primary_edited_date` app config flag is on, the edited badge is
-// * replaced by the actual edit time ("edited at HH:MM" / "edited on <date> at HH:MM")
-// * shown in place of the sent time — matches tdesktop's EditedPrimary behaviour.
 const isSameDay = (a: Date, b: Date) => {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 };
@@ -138,7 +130,6 @@ const makeEffect = (props: {
         deferred.resolve();
       }
 
-      // * preload effect
       const {doc, thumb} = await getDocForEffect(availableEffect);
       appDownloadManager.downloadMedia({
         media: doc,
@@ -183,7 +174,6 @@ export const fireMessageEffect = ({e, isOut, element, middleware, scrollable, ef
       return;
     }
 
-    // * the effect flies from the message's side of the chat toward the middle; RTL swaps the sides
     const isOnRight = !!isOut !== I18n.getIsRTL();
     const {animationDiv, stickerPromise} = wrapStickerAnimation({
       doc,
@@ -230,15 +220,12 @@ export const fireMessageEffectByBubble = ({timeEffect, bubble, e, scrollable}: {
   });
 };
 
-// const makeSponsored = () => i18n('SponsoredMessage');
-
 // * the refreshes of a bubble's reply quote asked for: the one put in is the one asked for last, whichever comes first
 const replyRefreshes: WeakMap<HTMLElement, number> = new WeakMap();
 
 // * how long a quote made anew waits to show all of itself before it is put in: the one shown stays till then
 const REPLY_SWAP_TIMEOUT = 3000;
 
-/** what a reply quote is made from: the reply's header and the message it replies to, as the mirror has them */
 type ReplySource = {
   replyTo: MessageReplyHeader,
   original: ReturnType<typeof apiManagerProxy.getMessageByPeer>,
@@ -246,7 +233,6 @@ type ReplySource = {
   // * (`wrapMessageForReply`)
   caption?: Message.message
 };
-// * what each quote put in was made from (`setReply`)
 const replySources: WeakMap<HTMLElement, ReplySource> = new WeakMap();
 // * what a quote does not show, and a download of the same message renews anyway: the references of its files
 const REPLY_SOURCE_RENEWED_KEYS = new Set<string>(['file_reference']);
@@ -275,21 +261,87 @@ function getReplySourceKey(source: ReplySource) {
   } catch(err) {}
 }
 
-/** the quote shown is made from what a refresh would make it from: the mirror's message is a new copy at every save */
 function isSameReplySource(shown: ReplySource, source: ReplySource) {
   if(!shown) return false;
   if(shown.replyTo === source.replyTo && shown.original === source.original && shown.caption === source.caption) {
     return true;
   }
 
+  // The mirror creates a fresh message object on save, so compare reply content when references differ.
   const key = getReplySourceKey(source);
   return key !== undefined && key === getReplySourceKey(shown);
 }
 
 export namespace MessageRender {
-  /* export const setText = () => {
+  export const getTimeParts = (options: {
+    chatType: ChatType,
+    message: Message.message | Message.messageService,
+    isOut: boolean
+  }) => {
+    const {chatType, message} = options;
+    const isMessage = !('action' in message);
+    const includeDate = message.peerId === rootScope.myId && (!options.isOut);
 
-  }; */
+    let timestamp = message.date;
+    if(includeDate && isMessage && message.fwd_from) {
+      const fwdTime = message.fwd_from.saved_date || message.fwd_from.date;
+      timestamp = fwdTime || timestamp;
+    }
+    const date = new Date(timestamp * 1000);
+
+    const fwdFrom = isMessage && message.fwd_from;
+
+    const editDate = isMessage && (message as Message.message).edit_date;
+    const editedPrimary = isMessage &&
+      !!useAppConfig().message_primary_edited_date &&
+      !!editDate &&
+      chatType !== ChatType.Scheduled &&
+      !(message as Message.message).pFlags.edit_hide &&
+      !(includeDate && !!fwdFrom);
+
+    return {includeDate, date, fwdFrom, editDate, editedPrimary};
+  };
+
+  export const makeTimeEffect = (docId: DocId, middleware: Middleware, loadPromises?: Promise<any>[]) => {
+    return makeEffect({docId, middleware, loadPromises});
+  };
+
+  export const makeTimeOf =({date, includeDate, editDate, editedPrimary}: ReturnType<typeof getTimeParts>) => {
+    return editedPrimary ?
+      makeEditedTime(date, new Date(editDate * 1000)) :
+      makeTime(date, includeDate);
+  };
+
+  export const makePostViews = (views: number) => {
+    const postViewsSpan = document.createElement('span');
+    postViewsSpan.classList.add('post-views');
+    postViewsSpan.textContent = formatNumber(views, 1);
+    return postViewsSpan;
+  };
+
+  // Widgets outside chat history cannot query the bot even if `can_query` is set.
+  export const makeWidgetNetworkMarker = (chatType: ChatType, message: Message.message | Message.messageService) => {
+    if(message._ !== 'message') {
+      return;
+    }
+
+    const messageMedia = message.media;
+    if(
+      messageMedia?._ !== 'messageMediaWidget' ||
+      !messageMedia.pFlags.can_query ||
+      !isHistoryMessage(chatType, message) ||
+      !isWidgetRenderingEnabled()
+    ) {
+      return;
+    }
+
+    const marker = Icon('web_filled', 'time-icon', 'time-part', 'time-widget-network');
+    const explanation = I18n.format('Widget.NetworkMarker', true);
+    marker.removeAttribute('aria-hidden');
+    marker.setAttribute('role', 'img');
+    marker.setAttribute('aria-label', explanation);
+    return marker;
+  };
 
   export const setTime = (options: {
     chat: Chat,
@@ -302,49 +354,21 @@ export namespace MessageRender {
     loadPromises?: Promise<any>[]
   }) => {
     const {chatType, message, groupedMessagesCount} = options;
-    const isMessage = !('action' in message)/*  && !isSponsored */;
-    const includeDate = message.peerId === rootScope.myId && (!options.isOut/*  || !!options.chat.threadId */);
+    const isMessage = !('action' in message);
+    const timeParts = getTimeParts(options);
+    const {fwdFrom, editedPrimary} = timeParts;
     const args: (HTMLElement | string)[] = [];
-
-    let timestamp = message.date;
-    if(includeDate && isMessage && message.fwd_from) {
-      const fwdTime = message.fwd_from.saved_date || message.fwd_from.date;
-      timestamp = fwdTime || timestamp;
-    }
-    const date = new Date(timestamp * 1000);
 
     let editedSpan: HTMLElement,
       importedSpan: HTMLElement,
       effectSpan: HTMLElement;
-    // sponsoredSpan: HTMLElement;
-    // reactionsElement: ReactionsElement,
-    // reactionsMessage: Message.message;
 
-    // const isSponsored = !!(message as Message.message).pFlags.sponsored;
-    // let hasReactions: boolean;
+    const time: HTMLElement = makeTimeOf(timeParts);
 
-    const fwdFrom = isMessage && message.fwd_from;
-
-    // * when enabled by app config, an edited message shows its actual edit time in place of the
-    // * sent time (and drops the separate "edited" badge) — but not when the footer is already
-    // * showing a forwarded/saved date (matches tdesktop's EditedPrimary && !ForwardedDate).
-    const editDate = isMessage && (message as Message.message).edit_date;
-    const editedPrimary = isMessage &&
-      !!useAppConfig().message_primary_edited_date &&
-      !!editDate &&
-      chatType !== ChatType.Scheduled &&
-      !(message as Message.message).pFlags.edit_hide &&
-      !(includeDate && !!fwdFrom);
-
-    const time: HTMLElement = /* isSponsored ? undefined :  */editedPrimary ?
-      makeEditedTime(date, new Date(editDate * 1000)) :
-      makeTime(date, includeDate);
-
-    let title = /* isSponsored ? undefined :  */getFullDate(new Date(message.date * 1000));
+    let title = getFullDate(new Date(message.date * 1000));
     if(isMessage) {
       title += (message.edit_date && !message.pFlags.edit_hide ? `\nEdited: ${getFullDate(new Date(message.edit_date * 1000))}` : '') +
         (fwdFrom ? `\nOriginal: ${getFullDate(new Date(fwdFrom.saved_date || fwdFrom.date * 1000))}` : '');
-      // * the import comes first, as in tdesktop's tooltip: the dates below are the file's
       if(fwdFrom?.pFlags?.imported) {
         title = I18n.format('ImportedInfo', true) + '\n\n' + title;
       }
@@ -360,27 +384,14 @@ export namespace MessageRender {
         args.push(span, icon);
       }
 
-      // the network marker (docs/integration.md): a tap on this widget may send data to the bot's server; a message
-      // that is not of the chat's history asks nothing (bubbles.ts)
-      if(
-        messageMedia?._ === 'messageMediaWidget' &&
-        messageMedia.pFlags.can_query &&
-        isHistoryMessage(chatType, message) &&
-        isWidgetRenderingEnabled()
-      ) {
-        const marker = Icon('web_filled', 'time-icon', 'time-part', 'time-widget-network');
-        const explanation = I18n.format('Widget.NetworkMarker', true);
-        marker.removeAttribute('aria-hidden');
-        marker.setAttribute('role', 'img');
-        marker.setAttribute('aria-label', explanation);
+      const marker = makeWidgetNetworkMarker(chatType, message);
+      if(marker) {
         args.push(marker);
-        title += '\n' + explanation;
+        title += '\n' + marker.getAttribute('aria-label');
       }
 
       if(message.views) {
-        const postViewsSpan = document.createElement('span');
-        postViewsSpan.classList.add('post-views');
-        postViewsSpan.textContent = formatNumber(message.views, 1);
+        const postViewsSpan = makePostViews(message.views);
 
         const channelViews = Icon('channelviews_filled', 'time-icon', 'time-part', 'time-icon-views');
 
@@ -427,7 +438,7 @@ export namespace MessageRender {
         args.unshift(i);
       }
 
-      if(message.effect) {
+      if(message.effect && !(options.chat?.isBubbleless && !options.isOut)) {
         effectSpan = makeEffect({onlyElement: true});
         args.push(effectSpan);
       }
@@ -441,19 +452,7 @@ export namespace MessageRender {
         );
         args.push(inlineStars)
       }
-
-      // if(USER_REACTIONS_INLINE && message.peer_id._ === 'peerUser'/*  && message.reactions?.results?.length */) {
-      //   hasReactions = true;
-
-      //   reactionsMessage = options.reactionsMessage;
-      //   reactionsElement = new ReactionsElement();
-      //   reactionsElement.init(reactionsMessage, 'inline', true);
-      //   reactionsElement.render();
-      //   args.unshift(reactionsElement);
-      // }
-    }/*  else if(isSponsored) {
-      args.push(sponsoredSpan = makeSponsored());
-    } */
+    }
 
     let repeatSpan: HTMLElement;
     if(isMessage && message.schedule_repeat_period) {
@@ -467,7 +466,6 @@ export namespace MessageRender {
 
     const timeSpan = document.createElement('span');
     timeSpan.classList.add('time');
-    // if(title) timeSpan.title = title;
     timeSpan.append(...args);
 
     const inner = document.createElement('div');
@@ -483,23 +481,11 @@ export namespace MessageRender {
     if(importedSpan) {
       clonedArgs[clonedArgs.indexOf(importedSpan)] = makeImported();
     }
-    // if(sponsoredSpan) {
-    //   clonedArgs[clonedArgs.indexOf(sponsoredSpan)] = makeSponsored();
-    // }
-    // if(reactionsElement) {
-    //   const _reactionsElement = clonedArgs[clonedArgs.indexOf(reactionsElement)] = new ReactionsElement();
-    //   _reactionsElement.init(reactionsMessage, 'inline');
-    //   _reactionsElement.render();
-    // }
     if(repeatSpan) {
       clonedArgs[clonedArgs.indexOf(repeatSpan)] = makeScheduleRepeatPeriod((message as Message.message).schedule_repeat_period);
     }
     if(effectSpan) {
-      clonedArgs[clonedArgs.indexOf(effectSpan)] = makeEffect({
-        docId: (message as Message.message).effect,
-        middleware: options.middleware,
-        loadPromises: options.loadPromises
-      });
+      clonedArgs[clonedArgs.indexOf(effectSpan)] = makeTimeEffect((message as Message.message).effect, options.middleware, options.loadPromises);
     }
     clonedArgs = clonedArgs.map((a) => {
       return a instanceof HTMLElement &&
@@ -510,9 +496,7 @@ export namespace MessageRender {
           a;
     });
     if(time) {
-      clonedArgs[clonedArgs.length - 1] = editedPrimary ? // clone time
-        makeEditedTime(date, new Date(editDate * 1000)) :
-        makeTime(date, includeDate);
+      clonedArgs[clonedArgs.length - 1] = makeTimeOf(timeParts);
     }
     inner.append(...clonedArgs);
 
@@ -558,9 +542,7 @@ export namespace MessageRender {
     isStandaloneMedia: boolean,
     isOut: boolean,
     fromUpdate?: boolean,
-    /** the bubble's render's loads: a quote put in with the bubble is laid out with its names already in it */
     loadPromises?: Promise<any>[],
-    /** puts the quote made in place of the one shown: at once, or as a change of the bubble the caller shows */
     swap?: (callback: () => void) => void
   }) => {
     const managers = bindManagersToSession(rootScope.managers);
@@ -628,7 +610,6 @@ export namespace MessageRender {
     if(isStoryReply) {
       if(!originalStory.cached) {
         managers.appMessagesManager.fetchMessageReplyTo(message);
-        // needUpdate.push(forUpdate = {replyToPeerId, replyStoryId: replyTo.story_id, mid: message.mid, peerId: message.peerId});
         originalPeerTitle = i18n('Loading');
       } else {
         titlePeerId = replyToPeerId;
@@ -640,7 +621,6 @@ export namespace MessageRender {
         }, titleLoadPromises);
       }
     } else if(!originalMessage) {
-      // from different peer
       if(replyTo.reply_from) {
         isReplyFromAnotherPeer = true;
         titlePeerId = getPeerId(replyTo.reply_from?.from_id || replyTo.reply_to_peer_id);
@@ -654,7 +634,6 @@ export namespace MessageRender {
       } else if(replyTo.reply_to_msg_deleted) {
         originalPeerTitle = i18n('DeletedMessage');
       } else {
-        // needUpdate.push(forUpdate = {replyToPeerId, replyMid: message.reply_to_mid, mid: message.mid, peerId: message.peerId});
         managers.appMessagesManager.fetchMessageReplyTo(message);
 
         originalPeerTitle = i18n('Loading');
@@ -753,7 +732,6 @@ export namespace MessageRender {
       });
     } else {
       appendCallback(container);
-      // bubbleContainer.insertBefore(, nameContainer);
       bubble.classList.add('is-reply');
     }
 

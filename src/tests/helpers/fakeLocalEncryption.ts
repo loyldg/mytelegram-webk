@@ -1,12 +1,7 @@
 import {IDBFactory, IDBKeyRange} from 'fake-indexeddb';
 
-/**
- * The passcode's key, faked: it xors the payload with its id, so what is read with another key is garbage, as with the
- * real one
- */
 export const fakeEncryptionKey = (id: number) => ({id}) as any as CryptoKey;
 
-/** The crypto worker's local encryption with fake keys: `vi.mock('@lib/crypto/cryptoMessagePort', () => fakeCryptoMessagePort)` */
 export const fakeCryptoMessagePort = {
   default: {
     invokeCryptoNew: async({method, args}: any) => {
@@ -23,18 +18,13 @@ const xor = (bytes: Uint8Array, key: CryptoKey) => new Uint8Array(Array.from(byt
 export const encryptForTest = (data: Record<string, any>, key: CryptoKey) => xor(new TextEncoder().encode(JSON.stringify(data)), key);
 export const decryptForTest = (bytes: Uint8Array, key: CryptoKey) => JSON.parse(new TextDecoder().decode(xor(bytes, key)));
 
-/** fake-indexeddb under jsdom; `indexedDB` itself is the test's to set */
 export function setUpFakeIndexedDB() {
   (globalThis as any).IDBKeyRange = IDBKeyRange;
   // * fake-indexeddb returns typed arrays from node's realm, which jsdom's own `Uint8Array` disowns
   (globalThis as any).Uint8Array = new TextEncoder().encode('').constructor;
 }
 
-/**
- * A page started anew with `plain` in its localStorage and the passcode on, entered with `key`: the storage's modules,
- * fresh, and the store localStorage's encrypted values are kept in
- */
-export async function startWithPasscode(plain: Record<string, any>, key: CryptoKey) {
+export async function startDevice(plain: Record<string, any> = {}) {
   vi.resetModules();
   (globalThis as any).indexedDB = new IDBFactory();
   localStorage.clear();
@@ -45,27 +35,38 @@ export async function startWithPasscode(plain: Record<string, any>, key: CryptoK
   const [
     {default: LocalStorageController, LocalStorage},
     {default: IDBStorage},
-    {getCommonDatabaseState},
-    {default: DeferredIsUsingPasscode},
-    {default: EncryptionKeyStore}
+    {getCommonDatabaseState}
   ] = await Promise.all([
     import('@lib/localStorage'),
     import('@lib/files/idb'),
-    import('@config/databases/state'),
+    import('@config/databases/state')
+  ]);
+
+  return {LocalStorageController, LocalStorage, encryptedStore: new IDBStorage(getCommonDatabaseState(), 'localStorage__encrypted')};
+}
+
+export async function startWithPasscode(plain: Record<string, any>, key: CryptoKey) {
+  const device = await startDevice(plain);
+  await markPasscodeOn(key);
+  return device;
+}
+
+async function markPasscodeOn(key: CryptoKey) {
+  const [{default: DeferredIsUsingPasscode}, {default: EncryptionKeyStore}] = await Promise.all([
     import('@lib/passcode/deferredIsUsingPasscode'),
     import('@lib/passcode/keyStore')
   ]);
 
   DeferredIsUsingPasscode.resolveDeferred(true);
   EncryptionKeyStore.save(key);
-
-  return {LocalStorageController, LocalStorage, encryptedStore: new IDBStorage(getCommonDatabaseState(), 'localStorage__encrypted')};
 }
 
-/**
- * The passcode changed to `key`, as the worker's changePasscode changes it: every store open by now is read with the old
- * key and written with the new one
- */
+export async function turnPasscodeOn(key: CryptoKey) {
+  await markPasscodeOn(key);
+  const {default: AppStorage} = await import('@lib/storage');
+  await AppStorage.toggleEncryptedForAll(true);
+}
+
 export async function changePasscodeKey(key: CryptoKey) {
   const [{default: AppStorage}, {default: EncryptionKeyStore}] = await Promise.all([
     import('@lib/storage'),

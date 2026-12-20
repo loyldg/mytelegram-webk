@@ -17,8 +17,6 @@ beforeAll(() => {
   EncryptionKeyStore.save(KEY);
 });
 
-// * with the passcode on, a store is written whole, encrypted, after each change: one write the browser refused (the
-// * disk full, the connection closed) must not leave every later change in memory only, lost with the next reload
 test('an encrypted store goes on saving after a write that failed', async() => {
   const db = getDatabaseState(1);
   const layer = EncryptedStorageLayer.getInstance(db, 'session__encrypted');
@@ -26,12 +24,15 @@ test('an encrypted store goes on saving after a write that failed', async() => {
 
   const refused = new DOMException('The quota has been exceeded.', 'QuotaExceededError');
   const save = vi.spyOn(IDBStorage.prototype, 'save').mockRejectedValueOnce(refused);
+  let told: unknown;
   const unhandled = await collectUnhandledRejections(async() => {
     await layer.save('first', 1);
+    await layer.whenSaved(true).catch((error) => told = error);
     await pause(20);
   });
   expect(save).toHaveBeenCalledTimes(1);
-  expect(unhandled).toEqual([refused]);
+  expect(told).toBe(refused);
+  expect(unhandled).toEqual([]);
 
   await layer.save('second', 2);
   await pause(20);

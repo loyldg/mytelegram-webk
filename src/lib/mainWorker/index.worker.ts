@@ -1,4 +1,3 @@
-// just to include
 import '@lib/polyfill';
 import '@helpers/peerIdPolyfill';
 
@@ -7,6 +6,7 @@ import {setEnvironment} from '@environment/utils';
 import transportController from '@lib/mtproto/transports/controller';
 import MTProtoMessagePort from '@lib/mainWorker/mainMessagePort';
 import appManagersManager from '@appManagers/appManagersManager';
+import type {Managers} from '@appManagers/createManagers';
 import listenMessagePort from '@helpers/listenMessagePort';
 import {logger} from '@lib/logger';
 import {clearLogBuffer, getLogEntries, setLogBufferEnabled} from '@lib/debug/logsBuffer';
@@ -21,29 +21,26 @@ import Modes from '@config/modes';
 import {IS_SANDBOX_PAGE} from '@config/debug';
 import {IS_WORKER} from '@helpers/context';
 import {ActiveAccountNumber} from '@lib/accounts/types';
-import commonStateStorage, {listenSettingsWrittenElsewhere, PASSCODE_ENABLED_KEY, readIsUsingPasscode, readSettingsWrittenSince, resetPendingNotifications} from '@lib/commonStateStorage';
+import commonStateStorage, {listenSettingsWrittenElsewhere, PASSCODE_ENABLED_KEY, readIsUsingPasscode, resetPendingNotifications} from '@lib/commonStateStorage';
 import DeferredIsUsingPasscode from '@lib/passcode/deferredIsUsingPasscode';
 import AppStorage from '@lib/storage';
 import {AppStoragesManager} from '@appManagers/appStoragesManager';
 import EncryptionKeyStore, {exportEncryptionKey, importEncryptionKey} from '@lib/passcode/keyStore';
 import sessionStorage from '@lib/sessionStorage';
 import CacheStorageController from '@lib/files/cacheStorage';
-import {ApiManager} from '@appManagers/apiManager';
+import {ApiManager, closeSignOuts, whenSignOutsLetGo} from '@appManagers/apiManager';
 import {useAutoLock} from '@lib/mainWorker/useAutoLock';
 import pushSingleManager from '@appManagers/pushSingleManager';
 import {createBroadcastChannelWrapper} from '@lib/broadcastChannelWrapper';
-import {announcePasscodeChange, isReloadForThisBuild, listenPasscodeChangesElsewhere, MainBroadcastChannelEvents, trackPasscodeChanges, unversionedMainBroadcastChannelName} from '@config/broadcastChannel';
+import {announcePasscodeChange, isReloadForThisBuild, listenPasscodeChangesElsewhere, listenSlotsMovedElsewhere, MainBroadcastChannelEvents, trackPasscodeChanges, unversionedMainBroadcastChannelName} from '@config/broadcastChannel';
 import objectUrlRegistry from '@lib/mainWorker/objectUrlRegistry';
 import SharedObjectUrlCache, {getSharedObjectURLCacheStats, resetSharedObjectURLCaches} from '@lib/mainWorker/sharedObjectUrlCache';
 import TabIntervals from '@lib/mainWorker/tabIntervals';
 
 
 const log = logger('MTPROTO');
-// let haveState = false;
 
-// pass isMaster=false so the non-master singleton lookup is correct when this
-// module is imported into the main thread under Modes.noWorker (otherwise
-// MTProtoMessagePort.MASTER_INSTANCE would be overwritten).
+// isMaster=false so the non-master singleton lookup is right when this module is imported into the main thread under Modes.noWorker (else MTProtoMessagePort.MASTER_INSTANCE would be overwritten)
 const port = new MTProtoMessagePort<false>(false);
 
 const backgroundObjectURLCache = new SharedObjectUrlCache<string>({
@@ -59,9 +56,12 @@ const tabIntervals = new TabIntervals((intervalId, source) => {
   port.invokeVoid('intervalCallback', intervalId, source);
 });
 
-// * another worker of the site changed the passcode: this one holds nothing of it any more, and a tab that connects
-// * still is sent to start again, with a worker of its own (listenPasscodeChangesElsewhere)
-let isRetired = false;
+let retiredWith: 'passcodeChangedElsewhere' | 'slotsMovedElsewhere';
+
+function retire(tell: typeof retiredWith) {
+  retiredWith = tell;
+  port.invokeVoid(tell, undefined);
+}
 
 const singleManagers = {
   [pushSingleManager.name]: pushSingleManager
@@ -71,9 +71,7 @@ port.addMultipleEventsListeners({
   environment: (environment) => {
     setEnvironment(environment);
 
-    // Probes the base DC every 10 s until a WebSocket opens. A sandbox runs on fixtures with no
-    // session (this worker's URL carries the page's `?popups=1` / `?widgets=1`): nothing there may
-    // reach Telegram, and nothing needs a transport.
+    // a sandbox runs on fixtures with no session: nothing there may reach Telegram, so no transport probing
     if(import.meta.env.VITE_MTPROTO_AUTO && Modes.multipleTransports && !IS_SANDBOX_PAGE) {
       transportController.waitForWebSocket();
     }
@@ -92,7 +90,6 @@ port.addMultipleEventsListeners({
     const caches = getSharedObjectURLCacheStats();
     const cacheStorage = CacheStorageController.getStats();
 
-    // * Summed over accounts: this thread is shared by all of them, and so is the footprint
     const files = {
       downloadPromises: 0,
       uploadPromises: 0,
@@ -118,10 +115,8 @@ port.addMultipleEventsListeners({
       searchStorages: 0
     };
 
-    // * Never force creation from a diagnostic - report zeroes instead if they are not up yet
-    const managersByAccount = appManagersManager.areManagersCreated ?
-      await appManagersManager.getManagersByAccount() :
-      {} as Awaited<ReturnType<typeof appManagersManager.getManagersByAccount>>;
+    // never force creation from a diagnostic: only accounts whose managers are up
+    const managersByAccount = appManagersManager.getReadyManagersByAccount();
     for(const accountNumber in managersByAccount) {
       const managers = managersByAccount[+accountNumber as ActiveAccountNumber];
       const fileStats = managers.apiFileManager.getMemoryStats();
@@ -140,7 +135,6 @@ port.addMultipleEventsListeners({
       }
     }
 
-    // * Process-wide, not per account - summing it over accounts would multiply it by their count
     const writers = getMemoryWriterStats();
     return readThreadMemory('mtproto', {
       accounts: Object.keys(managersByAccount).length,
@@ -162,77 +156,51 @@ port.addMultipleEventsListeners({
   setLogBufferEnabled: (enabled) => setLogBufferEnabled(enabled),
 
   state: ({state, resetStorages, pushedKeys, newVersion, oldVersion, userId, accountNumber, common, settingsChange}) => {
-    // if(haveState) {
-    //   return;
-    // }
-
     log('got state', accountNumber, state, pushedKeys);
 
     const appStateManager = appManagersManager.stateManagersByAccount[accountNumber];
-    appStateManager.userId = userId;
     appStateManager.newVersion = newVersion;
     appStateManager.oldVersion = oldVersion;
 
-    // * a tab that knows of a new version the account's updates started without (the tab that started them could
-    // * not read the state, or came first with nothing new): the version's message comes now
     if(newVersion) {
-      callbackify(appManagersManager.getManagersByAccount(), (managers) => {
-        managers[accountNumber]?.apiUpdatesManager.deliverChangelog();
+      appManagersManager.forEachMadeAccount((managers, madeAccountNumber) => {
+        madeAccountNumber === accountNumber && managers.apiUpdatesManager.deliverChangelog();
       });
     }
 
-    // * preserve self user
     if(userId && resetStorages.has('users')) {
       resetStorages.set('users', [userId]);
     }
 
-    appStateManager.resetStoragesPromise.resolve({
+    // of the shared settings the first slot's state holds, only what the start filled in or moved is written: a tab of another worker of the site may have changed them since
+    if(accountNumber === 1) {
+      appManagersManager.setSharedSettings(common, settingsChange);
+    }
+
+    const reset = {
       storages: resetStorages,
       callback: async() => {
         const promises: Promise<any>[] = [];
-
-        const map: Map<string, any> = new Map();
-        const pushedKeysCombined: string[] = [...pushedKeys];
-        if(accountNumber === 1) {
-          for(const key in common) {
-            map.set(key, common[key as keyof typeof common]);
-            pushedKeysCombined.push(key as any); // ! unoptimized, but it's ok for now since it's only one key
-          }
-        }
-
         for(const key in state) {
-          map.set(key, state[key as keyof typeof state]);
-        }
-
-        for(const [key, value] of map) {
-          // * of the settings, only what the start filled in or moved: a tab of another worker of the site may have
-          // * changed them since they were read for it
-          const promise = appStateManager.pushToState(key as any, value, true, !pushedKeysCombined.includes(key), settingsChange);
+          const promise = appStateManager.pushToState(key as keyof typeof state, state[key as keyof typeof state], true, !pushedKeys.has(key as keyof typeof state));
           promises.push(promise);
-        }
-
-        // * what other workers of the site wrote of the settings since the tab read them, before this one listened:
-        // * taken, and shown to the tabs, as soon as it is read - the settings are in already, for every account
-        if(accountNumber === 1 && settingsChange?.from) {
-          readSettingsWrittenSince(settingsChange.from.settings).then((written) => {
-            appStateManager.takeSettingsWrittenElsewhere(written);
-          }, (err) => log.error('settings written since', err));
         }
 
         await Promise.all(promises);
       }
-    });
-    // haveState = true;
+    };
+
+    appManagersManager.setAccountState(accountNumber, userId, reset);
   },
 
   toggleStorages: ({enabled, clearWrite}) => {
     return toggleStorages(enabled, clearWrite);
   },
 
-  // * the snapshots travel the same port ahead of the reply, so they are in place when it resolves
+  // the snapshots travel the same port ahead of the reply, so they are in place when it resolves
   mirrorAll: ({accountNumber}, source) => {
-    return callbackify(appManagersManager.getManagersByAccount(), (managers) => {
-      mirrorAccountTo(managers[accountNumber], source);
+    return appManagersManager.withAccountManagers(accountNumber, (managers) => {
+      mirrorAccountTo(managers, source);
     });
   },
 
@@ -258,9 +226,7 @@ port.addMultipleEventsListeners({
     return backgroundObjectURLCache.getOrCreate(owner, blob);
   },
 
-  // * Only worker-minted URLs (or non-blob strings) may be adopted here: a
-  // * blob URL minted by a tab dies with that tab while the registry would
-  // * keep serving it to the others.
+  // only worker-minted URLs (or non-blob strings) may be adopted here: a tab-minted blob URL dies with that tab while the registry would keep serving it to the others
   setSharedObjectURL: ({url, owner}, source) => {
     const {previousUrl} = backgroundObjectURLCache.adopt(owner, url);
     port.invokeExceptSource('sharedObjectURLUpdated', {owner, previousUrl, url}, source);
@@ -283,39 +249,38 @@ port.addMultipleEventsListeners({
   },
 
   toggleUsingPasscode: (payload, source) => answerPasscodeChange(async() => {
-    // * whether it is on says where the accounts are kept to whoever reads them (`whilePasscodeStays`): it is on before
-    // * anything is encrypted and off once everything is decrypted - stopped half way, what is left in the clear is
-    // * encrypted at the next start (`encryptLeftovers`). Set as the tab would set it, for the account it is on, by the
-    // * one write that turns it (`turnPasscode`), and on the disk before the change is done: this worker may close right
-    // * after it (`selfTerminate`)
+    // set as the tab would set it, for the account it is on, by the one write that turns it (`turnPasscode`), and on the disk before the change is done: this worker may close right after (`selfTerminate`). On before anything is encrypted and off once everything is decrypted - stopped half way, what is left in the clear is encrypted at the next start (`encryptLeftovers`)
     const setIsUsingPasscode = () => commonStateStorage.turnPasscode(
       payload.isUsingPasscode,
       () => appManagersManager.stateManagersByAccount[payload.accountNumber].setByKey(PASSCODE_ENABLED_KEY, payload.isUsingPasscode)
     );
 
     await whileChangingPasscode(async() => {
-      // * already as asked (two tabs turned it on, say): turned on again, the plain copy of the accounts' slots -
-      // * emptied the first time - would go over the encrypted one. Nor when it cannot be read: what this writes would
-      // * not reach the disk, the accounts moved all the same. Nothing is changed
+      // already as asked (two tabs turned it on): turned on again, the plain copy of the slots - emptied the first time - would go over the encrypted one. Nor when it cannot be read: what this writes would not reach the disk, the accounts moved all the same. Nothing is changed
       const isUsingPasscode = await readIsUsingPasscode();
       if(isUsingPasscode === undefined || isUsingPasscode === payload.isUsingPasscode) {
         throw makeError('CANCELED');
       }
 
       const encryptionKey = payload.isUsingPasscode ? await importEncryptionKey(payload.encryptionKey) : undefined;
-      // * who is in the slots as this client keeps them, before Web A sees them again
+      // read before anything changes, so a store that cannot be read stops the change here
+      if(!payload.isUsingPasscode) {
+        await Promise.all([
+          sessionStorage.loadEncryptable(),
+          AppStorage.reloadSharedEncryptedForAll()
+        ]);
+      }
+
       const slots = payload.isUsingPasscode ? undefined : await AppStoragesManager.readSlotsBeforeDecrypting();
       if(payload.isUsingPasscode) {
-        // * as Web A last sees the slots: still in the clear, while this worker reads them there
         await AppStoragesManager.settleBotStoresOfEverySlot();
-        // * what checks the passcode goes with the change it is for, and before the setting that asks for it
+        // what checks the passcode goes with the change it is for, and before the setting that asks for it
         await commonStateStorage.set({passcode: payload.toStore});
         await setIsUsingPasscode();
       }
 
       DeferredIsUsingPasscode.resolveDeferred(payload.isUsingPasscode);
-      // * when disabling, the old key stays until everything is decrypted - a store nobody has opened
-      // * yet still has to be read with it
+      // when disabling, the old key stays until everything is decrypted: a store nobody has opened yet still has to be read with it
       if(payload.isUsingPasscode) {
         EncryptionKeyStore.save(encryptionKey);
       }
@@ -328,9 +293,7 @@ port.addMultipleEventsListeners({
       ]);
 
       if(!payload.isUsingPasscode) {
-        // * as Web A first sees the slots again: what was kept with the passcode on goes with its user from now on. Before
-        // * the setting says it is off: it goes off with the stores marked (unless marking them failed) - a worker stopped
-        // * before that starts again with it on
+        // before the setting says it is off: it goes off with the stores marked (unless marking failed), so a worker stopped before that starts again with it on
         await AppStoragesManager.settleBotStoresOfEverySlot(slots);
         EncryptionKeyStore.save(null);
         await setIsUsingPasscode();
@@ -347,20 +310,23 @@ port.addMultipleEventsListeners({
   changePasscode: ({toStore, encryptionKey: encryptionKeyBytes}, source) => answerPasscodeChange(async() => {
     await whileChangingPasscode(async() => {
       const encryptionKey = await importEncryptionKey(encryptionKeyBytes);
-      await commonStateStorage.set({passcode: toStore});
 
-      // * the storages have to be read while the old key is still around, the ones that were never
-      // * opened would otherwise stay encrypted with it and become unreadable
-      await Promise.all([
-        AppStorage.loadEncryptedForAll(),
-        sessionStorage.loadEncryptable()
-      ]);
+      // the accounts' records are written over what is kept: none goes between the read with the old key and the write with the new one
+      await sessionStorage.whileKeyChanges(async() => {
+        // read while the old key is around, or the never-opened storages would stay encrypted with it and become unreadable
+        await Promise.all([
+          AppStorage.loadEncryptedForAll(),
+          sessionStorage.loadEncryptable()
+        ]);
 
-      EncryptionKeyStore.save(encryptionKey);
-      await Promise.all([
-        AppStorage.reEncryptEncrypted(),
-        sessionStorage.reEncryptEncryptable()
-      ]);
+        // set only once they are read: a change that fails reading them leaves the passcode they open with
+        await commonStateStorage.set({passcode: toStore});
+        EncryptionKeyStore.save(encryptionKey);
+        await Promise.all([
+          AppStorage.reEncryptEncrypted(),
+          sessionStorage.reEncryptEncryptable()
+        ]);
+      });
     });
 
     await tellOtherTabs(() => port.invokeExceptSourceAsync('saveEncryptionKey', encryptionKeyBytes, source));
@@ -371,7 +337,6 @@ port.addMultipleEventsListeners({
     if(isUsingPasscode) {
       if(!autoLockControls.isLocked()) {
         const encryptionKey = await exportEncryptionKey(await EncryptionKeyStore.get());
-        // * not if it locked meanwhile (closing, say)
         if(!autoLockControls.isLocked()) {
           await port.invoke('saveEncryptionKey', encryptionKey, undefined, source);
         }
@@ -390,7 +355,7 @@ port.addMultipleEventsListeners({
 
   saveEncryptionKey: async(payload, source) => {
     const encryptionKey = await importEncryptionKey(payload);
-    // * a closing worker takes no key: a change of the passcode it lets finish reads with the one it has
+    // a closing worker takes no key: a change of the passcode it lets finish reads with the one it has
     if(closingForReload.isFulfilled) {
       throw makeError('CANCELED');
     }
@@ -409,7 +374,7 @@ port.addMultipleEventsListeners({
     await port.invokeExceptSourceAsync('toggleCacheStorage', enabled, source);
   },
 
-  // * and the other tabs: what they have open of the caches cleared is of caches deleted, where nothing they save stays
+  // Reset handles in other tabs too. Writes through a handle to a deleted cache never reach the replacement cache.
   resetEncryptableCacheStorages: async(_, source) => {
     CacheStorageController.resetOpenEncryptableCacheStorages();
     await port.invokeExceptSourceAsync('resetEncryptableCacheStorages', undefined, source);
@@ -440,82 +405,49 @@ port.addMultipleEventsListeners({
   resetOpenCacheStoragesByNames: (names) => {
     CacheStorageController.resetOpenStoragesByNames(names);
   }
-
-  // socketProxy: (task) => {
-  //   const socketTask = task.payload;
-  //   const id = socketTask.id;
-
-  //   const socketProxied = socketsProxied.get(id);
-  //   if(socketTask.type === 'message') {
-  //     socketProxied.dispatchEvent('message', socketTask.payload);
-  //   } else if(socketTask.type === 'open') {
-  //     socketProxied.dispatchEvent('open');
-  //   } else if(socketTask.type === 'close') {
-  //     socketProxied.dispatchEvent('close');
-  //     socketsProxied.delete(id);
-  //   }
-  // },
 });
 
 log('MTProto start');
 
 appManagersManager.start();
-appManagersManager.getManagersByAccount();
 appTabsManager.start();
 
 let isFirst = true;
 
-// * the tabs' changes of the passcode this worker makes, from their asking till they are answered
 const passcodeChanges = trackPasscodeChanges();
 
-/**
- * A tab turns the passcode on, off or changes it: this worker does not close till the change is done and the tab is
- * answered (`selfTerminate`), and begins none once it is closing - the site starts again, and the tab goes with it
- */
+/** A tab turns the passcode on, off or changes it: this worker does not close till the change is done and the tab is answered (`selfTerminate`), and begins none once it is closing */
 function answerPasscodeChange<T>(change: () => Promise<T>): Promise<T> {
-  if(closingForReload.isFulfilled) {
+  if(passcodeChanges.isLetGo()) {
     return Promise.reject(makeError('CANCELED'));
   }
 
   return passcodeChanges.add(change());
 }
 
-/**
- * The worker's other tabs told of a change it made (`tell`, with its key): not by a worker that closes - locked, it
- * hands no key out, and every tab starts again anyway - nor waited for once it does: a frozen page answers only once
- * it is back
- */
+/** The worker's other tabs told of a change it made (`tell`, with its key): not by a worker that closes or retires, every tab starts again anyway */
 function tellOtherTabs(tell: () => Promise<unknown>) {
-  return closingForReload.isFulfilled ? undefined : Promise.race([tell(), closingForReload]);
+  return passcodeChanges.tell(tell);
 }
 
-/**
- * Turning the passcode on, off or changing it. The keys of the notifications not read yet go: kept encrypted with the
- * passcode on and in the clear with it off, those of before would not be read
- */
-// * the changes still waiting for their turn as the worker closes are not made (`closeForReload`): a page that holds
-// * the lock (frozen as it reads) would keep the worker from closing, and its tabs from starting again, for as long
-const dropWaitingChanges = new AbortController();
-
+/** Turning the passcode on, off or changing it. The keys of the notifications not read yet go: kept encrypted with the passcode on and in the clear with it off, those of before would not be read */
 function whileChangingPasscode(change: () => Promise<void>) {
   return announcePasscodeChange(mainBroadcastChannel, async() => {
     resetPendingNotifications();
     await change();
-  }, dropWaitingChanges.signal);
+  }, passcodeChanges.signal);
 }
 
 const autoLockControls = useAutoLock({
   onLock: () => {
     mainBroadcastChannel.emitVoid('reload');
-    // * as the others: a channel does not hear what it sends itself
+    // BroadcastChannel skips the sender, so close this worker directly as well.
     closeForReload();
   },
   getPort: () => port
 });
 
-// * another worker of the site turns the passcode on, changes it or turns it off: this one writes nothing more - the
-// * keys of the accounts in the clear among what it read at its start - and answers no tab with what it knew (a tab
-// * asking now waits), and once that worker is done its tabs end it and start again with what is stored
+// another worker of the site turns the passcode on, changes it or off: this one writes nothing more (the accounts' keys in the clear among what it read at its start) and answers no tab with what it knew; once that worker is done its tabs end this one and start again with what is stored
 listenPasscodeChangesElsewhere(mainBroadcastChannel, {
   onChanging: () => {
     toggleStorages(false, true);
@@ -524,24 +456,34 @@ listenPasscodeChangesElsewhere(mainBroadcastChannel, {
     autoLockControls.setIsLocked(true);
   },
   onChanged: () => {
-    isRetired = true;
-    port.invokeVoid('passcodeChangedElsewhere', undefined);
+    retire('passcodeChangedElsewhere');
   }
 });
 
-// * a setting changed in a tab of another worker of the site: this one's tabs show it too. The settings are kept for all
-// * the accounts, the first one's state holds them
+// another worker of the site signed an account out and moved the slots: this one holds its accounts by the old slot numbers and would write one's keys into another's slot. What it has under way goes to its end (a sign-out finds its slot by its session) and begins no more, a pending passcode change is not made, and its tabs start again
+let slotsMovedElsewhere = false;
+listenSlotsMovedElsewhere(mainBroadcastChannel, () => {
+  if(slotsMovedElsewhere || retiredWith || closingForReload.isFulfilled) {
+    return;
+  }
+
+  slotsMovedElsewhere = true;
+  passcodeChanges.letGo();
+  whenSignOutsLetGo().then(() => callbackify(whenNothingIsCut(), () => {
+    if(retiredWith || closingForReload.isFulfilled) {
+      return;
+    }
+
+    toggleStorages(false, true);
+    retire('slotsMovedElsewhere');
+  }));
+});
+
 listenSettingsWrittenElsewhere((written) => {
   appManagersManager.stateManagersByAccount[1].takeSettingsWrittenElsewhere(written);
 });
 
-// * every tab of the site starts again (a lock above all, from a tab or another worker's auto-lock), and whoever
-// * asks takes down its own worker only - the site may have more, a SharedWorker is one per URL (`makeWorkerURL`).
-// * This one goes too, not waiting for its last tab to leave: a tab that came back to it meanwhile would find it
-// * unlocked and be handed the passcode's key. Locked at once and for good, it tells its tabs first - a page
-// * reloading by the same message may have got here before it, and would wait for it for good - and those still
-// * coming in the moment left. A passcode change it makes is let finish first: told now, a page would start again
-// * only to come back to it, and what the change moves would be left half way
+// every tab of the site starts again (a lock above all), and whoever asks takes down its own worker only (a SharedWorker is one per URL, `makeWorkerURL`). This one goes too, not waiting for its last tab: one that came back meanwhile would find it unlocked and be handed the passcode's key. Locked at once and for good, it tells its tabs first (a page reloading by the same message may have got here before it and would wait for good). A passcode change it makes is let finish first: what it moves would be left half way
 const closingForReload = deferredPromise<void>();
 let toldClosing = false;
 mainBroadcastChannel.on('reload', (payload) => {
@@ -556,12 +498,12 @@ function closeForReload() {
   }
 
   closingForReload.resolve();
-  dropWaitingChanges.abort(makeError('CANCELED'));
+  passcodeChanges.letGo();
   autoLockControls.setIsLocked(true);
-  callbackify(passcodeChanges.whenDone(), () => {
+  callbackify(whenNothingIsCut(), () => {
     toldClosing = true;
     port.invokeVoid('workerClosing', undefined);
-    // * once what is sent has gone (a microtask later)
+    // Give the workerClosing message time to flush before terminating this worker.
     setTimeout(selfTerminate, 0);
   });
 }
@@ -574,6 +516,7 @@ function unlock() {
 
 appTabsManager.onTabStateChange = () => {
   const tabs = appTabsManager.getTabs();
+  tabs.forEach((tab) => appManagersManager.wantAccount(tab.state.accountNumber as ActiveAccountNumber));
   const areAllIdle = tabs.every((tab) => !!tab.state.idleStartTime);
 
   autoLockControls.setAreAllIdle(areAllIdle);
@@ -590,8 +533,8 @@ const onTabConnect = (source: MessageEventSource) => {
 
   objectUrlRegistry.registerSource(source);
   appTabsManager.addTab(source);
-  if(isRetired) {
-    port.invokeVoid('passcodeChangedElsewhere', undefined, source);
+  if(retiredWith) {
+    port.invokeVoid(retiredWith, undefined, source);
     return;
   }
 
@@ -599,17 +542,12 @@ const onTabConnect = (source: MessageEventSource) => {
     isFirst = false;
     resetPendingNotifications();
   } else {
-    callbackify(appManagersManager.getManagersByAccount(), (managers) => {
-      for(const key in managers) {
-        mirrorAccountTo(managers[key as any as ActiveAccountNumber], source);
-      }
-    });
+    appManagersManager.forEachMadeAccount((managers) => mirrorAccountTo(managers, source));
   }
 };
 
-// * snapshots of one account's mirrors for one tab: on connect, and when the tab switches to that account
 function mirrorAccountTo(
-  managers: Awaited<ReturnType<typeof appManagersManager.getManagersByAccount>>[ActiveAccountNumber],
+  managers: Managers,
   source: MessageEventSource
 ) {
   managers.thumbsStorage.mirrorAll(source);
@@ -620,21 +558,17 @@ function mirrorAccountTo(
 const onTabDisconnect = (source: MessageEventSource) => {
   objectUrlRegistry.releaseSource(source);
   tabIntervals.releaseSource(source);
+  const tabId = appTabsManager.getTabs().find((tab) => tab.source === source)?.state.id;
+  if(tabId !== undefined) appManagersManager.forEachMadeAccount((managers) => managers.apiFileManager.stopWaitingForTab(tabId));
   appTabsManager.deleteTab(source);
   autoLockControls.removeTab(source);
 };
 
-// Auto-listen only when actually running inside a Worker context.
-// In Modes.noWorker the proxy imports this module and drives connectInProcessTab
-// manually; falling through to listenMessagePort's else-branch would attach
-// `self` (the window) as a port and intercept unrelated window.postMessage.
+// Auto-listen only inside a Worker: in Modes.noWorker the proxy imports this module and drives connectInProcessTab, and listenMessagePort's else-branch would attach `self` (the window) as a port and intercept unrelated window.postMessage
 if(IS_WORKER) {
   listenMessagePort(port, onTabConnect, onTabDisconnect);
 }
 
-// Used by apiManagerProxy in Modes.noWorker: feed it one end of a MessageChannel
-// whose other end is attached to the proxy. Mirrors the SharedWorker `connect`
-// flow but for an in-realm port pair.
 export function connectInProcessTab(p: MessagePort) {
   port.attachListenPort(p);
   port.attachSendPort(p);
@@ -643,10 +577,14 @@ export function connectInProcessTab(p: MessagePort) {
 }
 
 
+function whenNothingIsCut() {
+  const underWay = [passcodeChanges.whenDone(), closeSignOuts()].filter(Boolean);
+  return underWay.length ? Promise.all(underWay) : undefined;
+}
+
 function selfTerminate() {
-  // * not half way through a passcode change: what it moves would be left half moved. It closes as for a reload, once
-  // * the change is done
-  if(passcodeChanges.whenDone()) {
+  // not half way through a passcode change or moving the slots: what they move would be left half moved. Closes as for a reload once they are done
+  if(whenNothingIsCut()) {
     closeForReload();
     return;
   }

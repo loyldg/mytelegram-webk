@@ -1,17 +1,9 @@
-// Without a service worker (none in the browser, ?noServiceWorker=1) the app runs on, only `apiManagerProxy` has no
-// `serviceMessagePort` - there is nothing there to tell. Turning the passcode on, changing it, off, or unlocking with
-// it tells the service worker too when there is one, and goes on without it when there is none: stopped half way,
-// turning it on left it on, with nothing encrypted and the plain copy of the auth keys left in localStorage - and
-// every unlock after it failed, the passcode taken for a wrong one. Nor is it waited for when its registration failed (the
-// script not loaded): the port is there, with nothing behind it to answer.
-
 const fakes = vi.hoisted(() => ({
   apiManagerProxy: {
     invoke: vi.fn(async(..._args: any[]): Promise<any> => undefined),
     invokeVoid: vi.fn(),
     changePasscodeInWorker: <T>(invoke: () => Promise<T>) => invoke(),
     serviceMessagePort: undefined as any,
-    // * whether a service worker is behind the port
     isServiceWorkerAttached: false,
     tellServiceWorker: (type: any, payload: any): Promise<unknown> => undefined
   },
@@ -48,9 +40,21 @@ import noop from '@helpers/noop';
 import deferred from '@/tests/helpers/deferred';
 import withTimeout from '@helpers/schedulers/withTimeout';
 import ServiceMessagePort, {tellServiceWorker} from '@lib/serviceWorker/serviceMessagePort';
+import {getBootSnapshotEpoch, getBootSnapshotKey} from '@lib/bootSnapshot/common';
+import {seedBootSnapshots, storedBootSnapshots} from '@/tests/helpers/bootSnapshots';
+import {storeBootSnapshot} from '@lib/bootSnapshot/lock';
+import {installWebLocks, removeWebLocks} from '@/tests/helpers/webLocks';
 
 const asked = () => fakes.apiManagerProxy.invoke.mock.calls.map(([type]) => type);
-// * what turning the passcode on tells the worker, and the service worker when there is one
+async function enablePasscodeHeldAtWorker() {
+  const encrypted = deferred();
+  fakes.apiManagerProxy.invoke.mockImplementation(async(type: string) => type === 'toggleUsingPasscode' ? encrypted.promise : undefined);
+  const enabling = usePasscodeActions().enablePasscode('1234');
+  enabling.catch(noop);
+  await vi.waitFor(() => expect(asked()).toContain('toggleUsingPasscode'), {timeout: 5000});
+  return {encrypted, enabling};
+}
+
 const TURNING_ON = ['toggleCacheStorage', 'resetEncryptableCacheStorages', 'toggleUsingPasscode', 'toggleCacheStorage'];
 
 describe('the passcode without a service worker', () => {
@@ -131,20 +135,14 @@ describe('the passcode without a service worker', () => {
     expect(serviceMessagePort.invoke.mock.calls.map(([type]) => type)).toEqual(TURNING_ON);
   });
 
-  // * removed as the last step before, it stayed in localStorage when a step after the encryption did not finish (the
-  // * service worker failing, the tab closed), and nothing removed it with the passcode on
   test('the plain copy of the auth keys goes once the worker has the accounts encrypted, never before', async() => {
-    const encrypted = deferred();
-    fakes.apiManagerProxy.invoke.mockImplementation(async(type: string) => type === 'toggleUsingPasscode' ? encrypted.promise : undefined);
     fakes.apiManagerProxy.serviceMessagePort = {
       invoke: vi.fn(async(type: string) => {
         if(type === 'toggleUsingPasscode') throw new Error('the service worker is gone');
       })
     };
 
-    const enabling = usePasscodeActions().enablePasscode('1234');
-    enabling.catch(noop);
-    await vi.waitFor(() => expect(asked()).toContain('toggleUsingPasscode'), {timeout: 5000});
+    const {encrypted, enabling} = await enablePasscodeHeldAtWorker();
     expect(fakes.updateStorageForLegacy).not.toHaveBeenCalled();
 
     encrypted.resolve();
@@ -162,7 +160,6 @@ describe('the passcode without a service worker', () => {
   });
 
   test('goes through when the service worker could not be registered: nothing waits for its answer', async() => {
-    // * the port as the registration leaves it then: made, with no service worker attached to it
     fakes.apiManagerProxy.serviceMessagePort = new ServiceMessagePort<true>();
     fakes.apiManagerProxy.isServiceWorkerAttached = false;
 
@@ -188,5 +185,26 @@ describe('the passcode without a service worker', () => {
     await vi.waitFor(() => expect(posted).toHaveBeenCalled());
     const told = posted.mock.calls.flatMap(([, task]: any[]) => task.type === 'batch' ? task.payload : [task]).map((task: any) => task.payload?.type);
     expect(told).toEqual(TURNING_ON);
+  });
+
+  test('every account\'s boot snapshot goes before the worker is asked, and none is written until the change ends', async() => {
+    installWebLocks();
+    try {
+      localStorage.setItem('account1', JSON.stringify({userId: '42'}));
+      seedBootSnapshots();
+      const madeBefore = getBootSnapshotEpoch();
+
+      const {encrypted, enabling} = await enablePasscodeHeldAtWorker();
+      expect(storedBootSnapshots()).toEqual([null, null, null, null]);
+      expect(getBootSnapshotEpoch()).not.toBe(madeBefore);
+      expect(await storeBootSnapshot(1, '42', '{}', getBootSnapshotEpoch())).toBe(false);
+
+      encrypted.resolve();
+      await enabling;
+      expect(localStorage.getItem(getBootSnapshotKey(1))).toBeNull();
+    } finally {
+      removeWebLocks();
+      localStorage.clear();
+    }
   });
 });

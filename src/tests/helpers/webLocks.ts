@@ -7,18 +7,14 @@ type FakeRequest = Lock & {
   reject: (reason: unknown) => void
 };
 
-// * the origin's Web Locks, which jsdom has not, as the spec gives them: a name is held by one exclusive holder or
-// * any number of shared ones, and its requests are granted in the order they were made - one waits while any before
-// * it does (`ifAvailable` and `signal` too; not `steal`). The holder is handed the lock it holds, in a task of its
-// * own: what awaits the request the lock was released by goes on first
-export function installWebLocks() {
+export function createWebLocks() {
+  // Web Locks runs the next grant callback in a task, after the releasing request's promise continuations.
   const inTask = (task: () => unknown) => pause(0).then(task);
 
   const held: Lock[] = [];
   const queue: FakeRequest[] = [];
 
   const isFree = ({name, mode}: Lock) => !held.some((lock) => lock.name === name && (mode === 'exclusive' || lock.mode === 'exclusive'));
-  // * a request is granted in turn: none of its name asked before it waits, and none held stands in its way
   const canGrant = (request: FakeRequest) => (queue.find((other) => other.name === request.name) ?? request) === request && isFree(request);
   const grant = (request: FakeRequest) => {
     const lock: Lock = {name: request.name, mode: request.mode};
@@ -65,9 +61,20 @@ export function installWebLocks() {
   const toInfo = ({name, mode}: Lock): LockInfo => ({name, mode, clientId: ''});
   const query = async(): Promise<LockManagerSnapshot> => ({held: held.map(toInfo), pending: queue.map(toInfo)});
 
-  Object.defineProperty(navigator, 'locks', {configurable: true, value: {request, query}});
+  return {request, query} as unknown as LockManager;
+}
+
+export function installWebLocks(locks = createWebLocks(), target: Navigator = navigator) {
+  Object.defineProperty(target, 'locks', {configurable: true, value: locks});
+  return locks;
 }
 
 export function removeWebLocks() {
   delete (navigator as {locks?: unknown}).locks;
+}
+
+export function stubWebLocks(locks: Partial<LockManager>) {
+  const before = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  installWebLocks(locks as LockManager);
+  return () => before ? Object.defineProperty(navigator, 'locks', before) : removeWebLocks();
 }

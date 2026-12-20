@@ -1,14 +1,8 @@
-import {announcePasscodeChange, listenPasscodeChangesElsewhere, PASSCODE_CHANGE_LOCK, PASSCODE_CHANGE_WAIT} from '@config/broadcastChannel';
+import {announcePasscodeChange, listenPasscodeChangesElsewhere, PASSCODE_CHANGE_LOCK, PASSCODE_CHANGE_WAIT, trackPasscodeChanges, whilePasscodeStays} from '@config/broadcastChannel';
 import {installWebLocks, removeWebLocks} from '@/tests/helpers/webLocks';
 import deferred from '@/tests/helpers/deferred';
-// * the store the settings are in, whether the passcode is on among them
 import {stored} from '@/tests/helpers/appStorageFake';
 
-// Another MTProto worker of the site turning the passcode on, changing it or turning it off: this one stops at once,
-// and its tabs start again only once that worker is done - started meanwhile, a worker would read the storages half
-// way through.
-
-// * the site's broadcast channel as the other worker hears it
 function createChannel() {
   const listeners: ((stage: 'changing' | 'changed') => void)[] = [];
   return {
@@ -55,7 +49,6 @@ test('its tabs start again when the other worker is gone without saying it is do
   const onChanged = vi.fn();
   listenPasscodeChangesElsewhere(channel, {onChanging: () => {}, onChanged});
 
-  // * the other worker holds the lock while it changes the passcode, and is gone with its last tab: the lock goes too
   let gone: () => void;
   navigator.locks.request(PASSCODE_CHANGE_LOCK, () => new Promise<void>((resolve) => gone = resolve));
   emit('changing');
@@ -67,9 +60,6 @@ test('its tabs start again when the other worker is gone without saying it is do
   expect(onChanged).toHaveBeenCalledTimes(1);
 });
 
-// * Its tab asked it to turn the passcode on or off, or change it, while the other worker did: it would start from what
-// * it read before that change, its passcode and key forgotten (`onChanging`) - one change would undo another, or wait
-// * for a key that never comes, holding the lock against every tab of the site
 test.each([
   ['before it hears of the other one', false],
   ['once it has heard of the other one', true]
@@ -133,4 +123,49 @@ test('a worker started while another one turns it off takes it for off: it may h
   await changing;
 
   expect(await DeferredIsUsingPasscode.isUsingPasscode()).toBe(false);
+});
+
+describe('a worker that lets its changes of the passcode go', () => {
+  const settled = async(changes: ReturnType<typeof trackPasscodeChanges>) => {
+    const done = changes.whenDone();
+    let isDone = !done;
+    done?.then(() => isDone = true);
+    await vi.advanceTimersByTimeAsync(0);
+    return isDone;
+  };
+
+  test('makes none still waiting for its turn: a reader elsewhere, frozen, may hold the lock for good', async() => {
+    installWebLocks();
+    const {channel} = createChannel();
+    const changes = trackPasscodeChanges();
+    whilePasscodeStays(() => new Promise<void>(() => {}));
+    await vi.advanceTimersByTimeAsync(0);
+
+    const change = vi.fn(async() => {});
+    const changing = changes.add(announcePasscodeChange(channel, change, changes.signal)).then(() => 'made', () => 'dropped');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await settled(changes)).toBe(false);
+
+    changes.letGo?.();
+    expect(await settled(changes)).toBe(true);
+    expect(await changing).toBe('dropped');
+    expect(change).not.toHaveBeenCalled();
+  });
+
+  test('waits no more for its tabs to hear of the one it made: a frozen page answers only once it is back', async() => {
+    const changes = trackPasscodeChanges();
+    const tell = vi.fn(() => new Promise<void>(() => {}));
+    changes.add((async() => {
+      await (changes.tell ? changes.tell(tell) : tell());
+    })());
+    expect(await settled(changes)).toBe(false);
+
+    changes.letGo?.();
+    expect(await settled(changes)).toBe(true);
+    changes.add((async() => {
+      await (changes.tell ? changes.tell(tell) : tell());
+    })());
+    expect(await settled(changes)).toBe(true);
+    expect(tell).toHaveBeenCalledTimes(1);
+  });
 });

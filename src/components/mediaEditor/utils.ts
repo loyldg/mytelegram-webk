@@ -5,6 +5,7 @@ import {FontInfo, FontKey, NumberPair, ResizableLayer, TextLayerInfo} from '@com
 import StickerType from '@config/stickerType';
 import {IS_FIREFOX} from '@environment/userAgent';
 import {isEncodedOnWhite} from '@helpers/canvas/fillUnderJpeg';
+import {getCoverScale} from '@helpers/canvas/getCoverCrop';
 import {hexaToHsla} from '@helpers/color';
 import {logger} from '@lib/logger';
 
@@ -12,26 +13,17 @@ export const log = logger('Media editor');
 
 export const delay = (timeout: number) => new Promise((resolve) => setTimeout(resolve, timeout));
 
-/** What the editor's result is made of, as its opener says */
 type ResultContext = Pick<MediaEditorContextValue, 'mediaType' | 'imageType'>;
 
-/** What a still picture is sent as: a JPEG, unless its opener asks for a PNG */
 export function getResultImageType(context: Pick<ResultContext, 'imageType'>) {
   return context.imageType ?? 'image/jpeg';
 }
 
-/**
- * Whether the editor draws the picture on white, as it is sent: a still picture goes as a JPEG, and with animated
- * stickers as a video - neither has alpha. Drawn so while editing too, so that what is shown is what is sent
- */
+/** Drawn on white while editing too: a JPEG and a video have no alpha, and what is shown is what is sent */
 export function isDrawnOnWhite(context: ResultContext) {
   return context.mediaType === 'image' && isEncodedOnWhite(getResultImageType(context));
 }
 
-/**
- * What the editor's WebGL `draw` takes besides the transform: the picture's size, whether it goes on white, and the
- * adjustments as the shader takes them
- */
 export function getDrawOptions(
   context: ResultContext,
   payload: RenderingPayload,
@@ -50,10 +42,6 @@ export function distance(p1: NumberPair, p2: NumberPair) {
   return Math.hypot(p1[0] - p2[0], p1[1] - p2[1]);
 }
 
-/**
- * Projects `to` onto the closest ray leaving `from` at a multiple of `step` radians — the angle
- * snapping other graphic editors do while a straight line is being drawn with Shift
- */
 export function snapToAngle(from: NumberPair, to: NumberPair, step = Math.PI / 4): NumberPair {
   const dx = to[0] - from[0], dy = to[1] - from[1];
   const angle = Math.round(Math.atan2(dy, dx) / step) * step;
@@ -73,7 +61,7 @@ export function getSnappedViewportsScale(ratio: number, vw1: number, vh1: number
   [vw1, vh1] = snapToViewport(ratio, vw1, vh1);
   [vw2, vh2] = snapToViewport(ratio, vw2, vh2);
 
-  return Math.max(vw1 / vw2, vh1 / vh2);
+  return getCoverScale(vw2, vh2, vw1, vh1);
 }
 
 export function getContrastColor(color: string) {
@@ -81,7 +69,6 @@ export function getContrastColor(color: string) {
 }
 
 
-// const isPureObject = (obj: any) => [Object.prototype, null].includes(Object.getPrototypeOf(obj));
 const isObject = (obj: any) => obj instanceof Object;
 
 const COMPARISON_ERROR = 0.001;
@@ -137,14 +124,7 @@ export function traverseObjectDeep(obj: any) {
   else if(obj instanceof Object) Object.values(obj).forEach(val => traverseObjectDeep(val));
 }
 
-/**
- * Frees the context's GPU memory now rather than at collection. A canvas that got no context (no
- * WebGL: a blocked GPU, a headless browser) has nothing to free; throwing here stopped the editor's
- * cleanup halfway, and the editor could not be closed.
- */
-export function cleanupWebGl(gl: WebGLRenderingContext | null) {
-  gl?.getExtension('WEBGL_lose_context')?.loseContext();
-}
+export {default as cleanupWebGl} from '@helpers/canvas/loseWebGLContext';
 
 export const availableQualityHeights = [
   240,

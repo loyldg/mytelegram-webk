@@ -11,7 +11,6 @@ vi.mock('@components/popups/newMedia', () => ({default: mocks.showNewMediaPopup}
 vi.mock('@components/popups/stickers', () => ({default: vi.fn()}));
 vi.mock('@components/toast', () => ({toastNew: vi.fn()}));
 vi.mock('@components/emoticonsDropdown/tabs/emoji', () => ({getEmojiFromElement: vi.fn()}));
-// * the server's clock, which only a status set for a time reads, not needed here
 vi.mock('@stores/serverTime', () => ({getServerTime: vi.fn()}));
 vi.mock('@lib/rootScope', () => ({
   default: {
@@ -22,15 +21,12 @@ vi.mock('@lib/rootScope', () => ({
 
 import createStickersContextMenu from '@helpers/dom/createStickersContextMenu';
 
-/**
- * The emoji panel is one for every chat and for the stories viewer, and a tab's menu of GIFs and stickers is made once.
- * What it sends goes through the composer on screen when it is opened - not the one it was made with.
- */
-
 function composer(peerId: PeerId) {
   return {
     chat: {peerId},
-    scheduleSending: vi.fn()
+    scheduleSending: vi.fn(),
+    handOffForQuickSend: vi.fn(() => true),
+    getDictationTurn: () => 3
   } as any as ChatInput & {scheduleSending: ReturnType<typeof vi.fn>};
 }
 
@@ -40,7 +36,6 @@ test('a GIF\'s menu sends with a caption and schedules in the chat on screen whe
   let onScreen = work;
   createStickersContextMenu({listenTo: document.createElement('div'), getChatInput: () => onScreen, isGif: true});
 
-  // * another chat is opened over the first one
   onScreen = mom;
 
   const gif = document.createElement('div');
@@ -59,4 +54,31 @@ test('a GIF\'s menu sends with a caption and schedules in the chat on screen whe
   press('Chat.Send.ScheduledMessage');
   expect(mom.scheduleSending).toHaveBeenCalledOnce();
   expect(work.scheduleSending).not.toHaveBeenCalled();
+});
+
+test('a sticker scheduled from its menu: the send after the picked time carries the press\'s dictation turn', async() => {
+  const chatInput = composer((20 as UserId).toPeerId(false)) as any;
+  chatInput.sendMessageWithDocument = vi.fn();
+  createStickersContextMenu({listenTo: document.createElement('div'), getChatInput: () => chatInput, isGif: true});
+  const gif = document.createElement('div');
+  gif.classList.add('gif');
+  gif.dataset.docId = '5';
+  const buttons = await openContextMenu(gif);
+  buttons.find((button) => button.text === 'Chat.Send.ScheduledMessage').onClick();
+  expect(chatInput.handOffForQuickSend).toHaveBeenCalledOnce();
+  expect(chatInput.scheduleSending.mock.lastCall[3]).toBe(3);
+  chatInput.scheduleSending.mock.lastCall[0]();
+  expect(chatInput.sendMessageWithDocument).toHaveBeenCalledWith(expect.objectContaining({dictationTurn: 3}));
+});
+
+test('a sticker scheduled from its menu while the dictation finishes waits: no scheduler opens', async() => {
+  const chatInput = composer((20 as UserId).toPeerId(false)) as any;
+  chatInput.handOffForQuickSend = vi.fn(() => false);
+  createStickersContextMenu({listenTo: document.createElement('div'), getChatInput: () => chatInput, isGif: true});
+  const gif = document.createElement('div');
+  gif.classList.add('gif');
+  gif.dataset.docId = '5';
+  const buttons = await openContextMenu(gif);
+  buttons.find((button) => button.text === 'Chat.Send.ScheduledMessage').onClick();
+  expect(chatInput.scheduleSending).not.toHaveBeenCalled();
 });

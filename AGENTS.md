@@ -353,6 +353,29 @@ Non-obvious rules — these differ from common defaults:
 
 Standard defaults, also enforced: single quotes, LF + final newline, no trailing whitespace, no tabs, max 2 blank lines, `prefer-const`. 2-space indent comes from `.editorconfig` (the linter only bans tabs).
 
+### Comments
+
+Agents write and read this code, and a file's comments are read again by every session that opens it. A comment
+stays only if it says what the code cannot:
+
+- **Why**, where the obvious alternative would break something: the measurement behind a number, a server, browser
+  or platform constraint, a reference client's behaviour followed on purpose, the bug an odd-looking line avoids.
+- **What cannot be seen from here**: an assumption of a caller, an invariant another module keeps, an order that
+  matters, a contract a public function's signature does not state.
+
+Everything else goes, and is not written in the first place:
+
+- prose that retells the code below it, a line per field restating its name or type, a file header that walks
+  through what its functions then do;
+- notes between agents and from the work on a task: briefs, contracts, task or package numbers, "as asked", what was
+  tried and dropped, review history — they belong to the task, not to the code;
+- the same explanation in several files: say it once, where the thing it explains lives;
+- commented-out code, and a comment that no longer matches the code — that one is a bug: fix it with the code or
+  delete it. History is in git.
+
+License headers, directives (`@ts-expect-error`, `@ts-ignore`, `oxlint-disable…` with its reason,
+`/* @vite-ignore */`, `/*#__PURE__*/`) and a `TODO` that says what is left to do stay.
+
 ## TypeScript Notes
 
 - `strict: true` but `strictNullChecks: false` and `strictPropertyInitialization: false`
@@ -770,6 +793,8 @@ import {Message, Chat, User, InputPeer} from '@layer';
     it, and with many items changing at once. A cost that matters gets a
     regression check (e.g. `e2e/dialogUnreadCounter.spec.ts` counts the
     layouts read while the counts of many rows change).
+- **Every final review also checks the change's comments** against "Comments" under "Code Style": what retells
+  the code, a note from the work on the task, a repeated or stale explanation goes.
 - **Every final review also checks the change in RTL** — mirrored, next to
   LTR, as "Right-to-left (RTL)" below describes. A screen that only works
   left to right is not finished.
@@ -810,9 +835,11 @@ import {Message, Chat, User, InputPeer} from '@layer';
   `[test-queue] … waits for its turn` and sit there: start suites in the
   background, never kill a waiting run to retry it, and see who is ahead with
   `bash scripts/test-queue.sh`. A Playwright run narrowed to some files or
-  tests gets at most 4 workers unless `--workers` says otherwise, so a few of
-  them share the machine; vitest on a few files does not queue at all.
-  Such a small run may also start out of turn, beside the budget, while the
+  tests (without `--workers`) starts in its turn on as many workers as the
+  budget has free, at least one — the whole budget when nothing else holds it;
+  vitest on a few files does not queue at all.
+  Such a run may also start out of turn, beside the budget, on at most 4
+  workers (or a run of at most 4 workers), while the
   run at the head of the queue could not start anyway and the machine is
   measured idle — CPUs and memory alike: a full run holds its workers for its
   whole life, and most of it leaves them idle. The head still starts as soon as
@@ -1156,7 +1183,8 @@ integration only points at them:
   `AskUserQuestion` → ask in chat.
 - `.claude/launch.json` (preview servers) and `.claude/settings.local.json`
   (permissions) are Claude-Code-specific; the Codex counterpart is
-  `~/.codex/config.toml`.
+  `~/.codex/config.toml`. That config needs `project_doc_max_bytes = 262144`: AGENTS.md is larger than Codex's
+  default 32 KiB budget, past which Codex silently drops the rest; `scripts/codex-review.sh` passes it itself.
 
 Re-create the Codex symlinks on a new machine (run from the repo root):
 
