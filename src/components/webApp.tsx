@@ -12,6 +12,8 @@ import {AppManagers} from '@lib/managers';
 import getAttachMenuBotIcon from '@appManagers/utils/attachMenuBots/getAttachMenuBotIcon';
 import I18n from '@lib/langPack';
 import Modes from '@config/modes';
+import {LEFT_COLUMN_ACTIVE_CLASSNAME} from '@lib/appColumns';
+import {ChatType} from '@components/chat/chatType';
 import {EmojiTextTsx} from '@lib/richTextProcessor/wrapEmojiText';
 import wrapEmojiTextSpan from '@lib/richTextProcessor/wrapEmojiTextSpan';
 import rootScope from '@lib/rootScope';
@@ -66,17 +68,14 @@ const SANDBOX_ATTRIBUTES = [
   'allow-forms',
   'allow-modals',
   'allow-storage-access-by-user-activation',
-  // * a 3D game made as a mini app captures the mouse as one sent as a game does (GAME_SANDBOX_ATTRIBUTES)
   'allow-pointer-lock'
 ].join(' ');
 
 export const DEVICEMOTION_TIMEOUT = 500;
 
-// * how often a motion sensor's readings go to a mini app that did not say (web_app_start_gyroscope's refresh_rate)
 const MOTION_REFRESH_RATE = 1000;
 type MotionSensorName = 'gyroscope' | 'accelerometer';
 type MotionReading = TelegramWebViewSendEventMap['gyroscope_changed'];
-// * how often a sensor is read, from the rate a mini app asks for
 const sensorPeriod = (refreshRate: number) => clamp(refreshRate, 20, 1000);
 const idleMotionSensor = () => ({freqMs: -1, lastEvent: 0, pending: false});
 
@@ -91,8 +90,7 @@ const MAX_CUSTOM_METHODS_IN_FLIGHT = 128;
  */
 const isCustomEmojiId = (id: unknown): id is DocId => typeof(id) === 'string' && /^\d{1,20}$/.test(id);
 
-// * what a popup of a mini app may hold (the Bot API's PopupParams), which its own library keeps to. A page can post the
-// * event past it, and the tab waits while a popup of any size is laid out: such a popup is not shown (Web A's rule)
+// Enforce the Bot API popup limits here too because a Mini App can post the event directly, bypassing its library.
 const POPUP_TITLE_MAX_LENGTH = 64;
 const POPUP_MESSAGE_MAX_LENGTH = 256;
 const POPUP_BUTTON_TEXT_MAX_LENGTH = 64;
@@ -112,19 +110,13 @@ export type WebAppLaunchOptions = {
   attachMenuBot?: AttachMenuBot,
   cacheKey?: string,
   onClose?: () => void,
-  // * closed before its page is gone: a close on its way, or of the page
   onClosing?: () => void,
   joinChat?: {
     queryIds: Long[]
   }
 };
 
-/**
- * What tells one opened app from another (`cacheKey`): the same app asked for again is shown, not opened twice. An app
- * joining a chat (`joinChatQueryId`) is the one of its join
- */
 export function getWebAppCacheKey(options: Partial<RequestWebViewOptions>, joinChatQueryId?: Long) {
-  // * an empty start parameter or url (a `?startapp` link) is none, as an omitted one is
   const parts: (string | number)[] = [options.botId, options.startParam || undefined, options.url || undefined];
   if(options.fromBotMenu || options.fromSideMenu || options.main) {
     parts.push('main');
@@ -140,7 +132,6 @@ export function getWebAppCacheKey(options: Partial<RequestWebViewOptions>, joinC
   }
 
   if(options.app) {
-    // * a named app (t.me/bot/app): another one of the same bot, asked for with the same start, is another app
     parts.push('app', options.app.id);
   }
 
@@ -151,6 +142,8 @@ export function getWebAppCacheKey(options: Partial<RequestWebViewOptions>, joinC
   return JSON.stringify(parts); // * a url holds '-' too: joined, it could pass for another key
 }
 
+const CONVERSATION_TYPES: Set<ChatType> = new Set([ChatType.Chat, ChatType.Discussion, ChatType.Saved]);
+
 export default class WebApp {
   private telegramWebView: TelegramWebView;
   private webViewResultUrl: WebViewResult.webViewResultUrl;
@@ -158,7 +151,6 @@ export default class WebApp {
   private attachMenuBot: AttachMenuBot;
   private botInfo: BotInfo.botInfo;
   private isCloseConfirmationNeeded: boolean;
-  // * the user's close waiting for their word: the app closing itself meanwhile takes it away with it
   private closeConfirmation: PopupPeerHandle;
   private lastHeaderColor: TelegramWebViewEventMap['web_app_set_header_color'];
   private showSettingsButton: boolean;
@@ -166,16 +158,12 @@ export default class WebApp {
   private reloadTimeout: number;
   private isDataSent: boolean;
   private iconElement: HTMLElement | SVGElement;
-  // * the frame's name for a screen reader, given to each frame made for the app (a reload makes a new one)
   private frameLabel: string;
   private listenerSetter: ListenerSetter;
   private destroyed: boolean;
   private joinChat: WebAppLaunchOptions['joinChat'];
   private joinChatDecisionHandled: boolean;
-  // * the payment forms this app's page asked for: one asked for again while it is being opened is the same form, and
-  // * the page is told of its end once. A page reloaded into a new frame asks anew
   private invoicesAsked: WeakSet<Promise<unknown>>;
-  // private mainButtonText: HTMLElement;
 
   public header: HTMLElement;
   public title: HTMLElement;
@@ -188,12 +176,8 @@ export default class WebApp {
 
   private fullscreenButtons: HTMLElement;
 
-  // * `byApp`: the app closes itself (web_app_close, its data or message sent, ...), which asks nothing - as tdesktop's
-  // * requestClose: only a close the user asks for confirms, when the app wants it (web_app_setup_closing_behavior)
   private forceHide: (byApp?: boolean) => void;
   private onBackStatus: (visible: boolean) => void;
-  // * the in-app browser it is a page of: whether that page is on screen (not one in the background, nor in a minimized
-  // * browser), and minimizing the browser. A popup that hosts it is always on screen
   private isInForeground?: () => boolean;
   private collapse?: () => void;
 
@@ -487,7 +471,6 @@ export default class WebApp {
       onClick: () => {
         this.telegramWebView.dispatchWebViewEvent('settings_button_pressed', undefined);
       },
-      // verify: () => (this.attachMenuBot && this.attachMenuBot.pFlags.has_settings) || this.webViewOptions.hasSettings
       verify: () => this.showSettingsButton
     }, {
       icon: 'bots',
@@ -545,16 +528,8 @@ export default class WebApp {
         showPeerReport(botPeerId);
       },
       verify: async() => canReportBot(botPeerId, await this.managers.appUsersManager.getUser(botId))
-    }, /* {
-      icon: 'plusround',
-      text: 'WebApp.InstallBot',
-      onClick: () => {
-        hotReloadGuard.appImManager.toggleBotInAttachMenu(botId, true).then(async(attachMenuBot) => {
-          this.attachMenuBot = attachMenuBot;
-        });
-      },
-      verify: () => this.attachMenuBot && this.attachMenuBot.pFlags.inactive
-    },  */{
+    },
+    {
       icon: 'delete',
       className: 'danger',
       text: 'BotWebViewDeleteBot',
@@ -587,13 +562,9 @@ export default class WebApp {
       theme_params: this.getThemeParams()
     });
   };
-
-  // * the window has no notch or system bars of its own to keep clear of (tdesktop answers zeros as well)
   protected sendSafeArea() {
     this.telegramWebView.dispatchWebViewEvent('safe_area_changed', {top: 0, left: 0, right: 0, bottom: 0});
   }
-
-  // * the full screen's close and menu buttons lie over the top of the page
   protected sendContentSafeArea() {
     this.telegramWebView.dispatchWebViewEvent('content_safe_area_changed', {
       top: document.fullscreenElement === this.body ? 56 : 0,
@@ -614,14 +585,12 @@ export default class WebApp {
       const textColor = getTextColor(luminance);
       const textOpacity = calculateOpacity(luminance, 2.5);
       const textRgbColor = rgbaToRgb([...textColor, textOpacity], rgb);
-      // const borderColor = rgbaToRgb([...rgb, 1 - 0.08], rgb || rgbaToRgb([255, 255, 255, 0.08], rgb));
       backgroundColor = hex;
       const primaryTextColor = `rgb(${textColor.join(',')})`;
       this.title.style.color = primaryTextColor;
       this.header.style.setProperty('--primary-text-color', primaryTextColor);
       this.header.style.setProperty('--secondary-text-color', `rgb(${textRgbColor.join(', ')})`);
       this.header.style.setProperty('--light-secondary-text-color', `rgba(${textColor.join(', ')}, ${0.08})`);
-      // this.header.style.setProperty('--border-color', `rgb(${borderColor.join(', ')})`);
       this.header.style.setProperty('--border-color', `rgba(${textColor.join(', ')}, ${0.08})`);
     } else {
       backgroundColor = this.getThemeParams()[color.color_key];
@@ -643,7 +612,6 @@ export default class WebApp {
     query,
     chat_types
   }: TelegramWebViewEventMap['web_app_switch_inline_query']) => {
-    // * the query goes into the chat on screen: an app out of sight does not write into one the user is in
     if(!this.isOnScreen()) {
       return;
     }
@@ -656,14 +624,35 @@ export default class WebApp {
 
     this.forceHide(true);
 
-    const chat = hotReloadGuard.appImManager.chat;
-    let peerId = chat.peerId, threadId = chat.threadId;
+    const {appImManager} = hotReloadGuard;
+    let peerId: PeerId, threadId: number, canSend = true;
     if(chat_types?.length) {
-      const chosenPeerId = await showPickUser3Popup(chat_types, ['send_inline']);
-      if(peerId !== chosenPeerId) {
-        peerId = chosenPeerId;
-        threadId = undefined;
-        await hotReloadGuard.appImManager.setInnerPeer({peerId});
+      peerId = await showPickUser3Popup(chat_types, ['send_inline']);
+      const {chat} = appImManager;
+      threadId = peerId === chat?.peerId ? chat.threadId : undefined;
+    } else {
+      ({peerId, threadId} = this.webViewOptions);
+      if(!peerId || this.joinChat) {
+        return;
+      }
+      peerId = await managers.appPeersManager.getPeerMigratedTo(peerId) || peerId;
+      canSend = await managers.appMessagesManager.canSendToPeer(peerId, threadId, 'send_inline');
+    }
+    if(isSessionLeaving(getManagersSession(managers))) {
+      return;
+    }
+
+    if(!canSend) {
+      toastNew({langPackKey: 'GlobalAttachInlineRestricted'});
+      return;
+    }
+    const {chat} = appImManager;
+    const isInSight = chat?.peerId === peerId && chat.threadId === threadId && CONVERSATION_TYPES.has(chat.type) &&
+      appImManager.isChatColumnShown() && !document.body.classList.contains(LEFT_COLUMN_ACTIVE_CLASSNAME);
+    if(!isInSight) {
+      await appImManager.setInnerPeer({peerId, threadId});
+      if(isSessionLeaving(getManagersSession(managers))) {
+        return;
       }
     }
 
@@ -723,7 +712,6 @@ export default class WebApp {
     window.removeEventListener('deviceorientationabsolute', this.handleDeviceOrientation, true);
     this.footerCleanup?.();
   }
-
 
   protected debouncePopupMethod<T extends AnyFunction, K extends keyof TelegramWebViewSendEventMap>(
     callback: T,
@@ -867,8 +855,8 @@ export default class WebApp {
           try {
             await managers.appUsersManager.updateEmojiStatus({
               _: 'emojiStatus',
-              document_id: doc.id, // * the emoji the popup showed
-              until: duration ? getServerTime() + duration : undefined // * by the server's clock
+              document_id: doc.id,
+              until: duration ? getServerTime() + duration : undefined
             });
             toastNew({langPackKey: 'SetAsEmojiStatusInfo'});
             telegramWebView.dispatchWebViewEvent('emoji_status_set', undefined);
@@ -971,8 +959,6 @@ export default class WebApp {
         botId: this.webViewOptions.botId.toPeerId(),
         onFinish: async(result) => {
           this._requestLocationPopup = false;
-          // * the answer is for this request whether or not it is remembered - in the account it was asked in, while the tab
-          // * is in it
           try {
             await this.managers.appBotsManager.writeBotInternalStorage(this.webViewOptions.botId, 'locationPermission', String(result));
           } catch(err) {
@@ -1058,15 +1044,11 @@ export default class WebApp {
     });
   }
 
-  // * a sensor that has not started in time is told it failed
   protected failSensorLater(name: MotionSensorName | 'device_orientation') {
     return window.setTimeout(() => {
       this.telegramWebView.dispatchWebViewEvent(`${name}_failed`, {error: 'UNSUPPORTED'});
     }, DEVICEMOTION_TIMEOUT);
   }
-
-  // * a sensor started (at the rate asked for, else the default one) or stopped: only its own state and its time to
-  // * answer change
   protected startMotionSensor(name: MotionSensorName, refreshRate?: number) {
     const sensor = this.motionSensors[name];
     clearTimeout(sensor.timeoutId);
@@ -1085,7 +1067,6 @@ export default class WebApp {
     this.telegramWebView.dispatchWebViewEvent(`${name}_stopped`, undefined);
   }
 
-  // * devicemotion is listened to while a sensor reads it
   protected listenToMotion() {
     window.removeEventListener('devicemotion', this.handleDeviceMotion, true);
     if(Object.values(this.motionSensors).some(({freqMs}) => freqMs !== -1)) {
@@ -1108,7 +1089,6 @@ export default class WebApp {
 
     let fileName: string;
     try {
-      // * the name the user reads is the one saved, its direction marks drawn as `_` (tdesktop's download box)
       fileName = fileNameFromUserString(event.file_name);
       const allow = await managers.appBotsManager.checkDownloadFileParams(
         webViewOptions.botId,
@@ -1138,7 +1118,6 @@ export default class WebApp {
           callback: () => {
             this._fileDownloadPending = false;
             telegramWebView.dispatchWebViewEvent('file_download_requested', {status: 'downloading'});
-            // try downloading with fetch
             appDownloadManager.downloadToDisc({
               media: {
                 _: 'inputWebFileLocation',
@@ -1176,7 +1155,7 @@ export default class WebApp {
   protected createWebView() {
     this.invoicesAsked = new WeakSet();
     const telegramWebView = this.telegramWebView = new TelegramWebView({
-      url: this.getWebViewUrl(this.webViewResultUrl.url), // fixme
+      url: this.getWebViewUrl(this.webViewResultUrl.url),
       origin: this.getSameOrigin(),
       sandbox: addSameOriginForForeignPage(SANDBOX_ATTRIBUTES, this.webViewResultUrl.url),
       allow: 'camera; microphone; geolocation; accelerometer; gyroscope; magnetometer; device-orientation; clipboard-write;',
@@ -1191,8 +1170,6 @@ export default class WebApp {
 
     let customMethodsInFlight = 0;
     const customMethodsWaiting: Array<() => void> = [];
-    // * a call that ends hands its place to the one that waited longest; those that waited past the app's end
-    // * (closed, its web view made anew) are not made
     const releaseCustomMethod = () => {
       if(this.destroyed || this.telegramWebView !== telegramWebView) {
         customMethodsWaiting.length = 0;
@@ -1215,8 +1192,6 @@ export default class WebApp {
           clearTimeout(this.reloadTimeout);
           this.reloadTimeout = undefined;
         }
-
-        // * what the document that goes asked for is not made for the one that comes
         customMethodsWaiting.length = 0;
       },
       web_app_ready: () => {
@@ -1250,7 +1225,6 @@ export default class WebApp {
         }
 
         this.managers.apiManager.getAppConfig().then((config) => {
-          // * an app out of sight, or gone out of sight while the list was read, opens nothing
           if(!this.isOnScreen()) {
             return;
           }
@@ -1265,8 +1239,6 @@ export default class WebApp {
         })
       },
       web_app_open_tg_link: ({path_full}) => {
-        // * an app out of sight does not take the client elsewhere; one on screen gives way to what its link opens -
-        // * a chat with a draft of its text among them - and the user sees it before any key of theirs reaches it
         if(!this.isOnScreen()) {
           return;
         }
@@ -1285,6 +1257,7 @@ export default class WebApp {
         };
 
         const opening = hotReloadGuard.internalLinkProcessor.processInvoiceLink(link);
+        // The invoice opener reuses its promise while a form opens. Subscribe once per frame so the page receives one close event.
         if(this.invoicesAsked.has(opening)) {
           return;
         }
@@ -1292,7 +1265,7 @@ export default class WebApp {
         this.invoicesAsked.add(opening);
         opening.then((popupPayment) => {
           popupPayment.addEventListener('finish', onInvoiceClosed);
-        }, () => { // * an invoice that does not open (a bad slug, a form the server refuses) is a failed one, as in tdesktop
+        }, () => {
           onInvoiceClosed('failed');
         });
       },
@@ -1314,7 +1287,6 @@ export default class WebApp {
         const managers = bindManagersToSession(this.managers);
         const botId = this.webViewOptions.botId;
         const status: TelegramWebViewSendEventMap['write_access_requested'] = {status: 'allowed'};
-        // * a check that fails is a request that did not go through: the app is answered all the same
         try {
           const canSendMessage = await managers.appBotsManager.canSendMessage(botId);
           if(!canSendMessage) {
@@ -1566,8 +1538,6 @@ export default class WebApp {
   public async getTitle(plain: true): Promise<string>;
   public async getTitle(plain: false): Promise<HTMLElement>;
   public async getTitle(plain: boolean): Promise<string | HTMLElement> {
-    // * a named app (t.me/bot/app) by its own name, as tdesktop titles it (WebViewInstance::requestApp; one with none,
-    // * by its bot's), an app of the attachment menu by its name there, any other by its bot's
     const {app} = this.webViewOptions;
     const title = app?._ === 'botApp' ? app.title : this.attachMenuBot?.short_name;
     if(title) {
@@ -1575,7 +1545,7 @@ export default class WebApp {
         return title;
       }
 
-      return wrapEmojiTextSpan(title); // * in a direction of its own, as a peer's title is
+      return wrapEmojiTextSpan(title);
     }
 
     const peerId = this.getPeerId();
@@ -1585,8 +1555,6 @@ export default class WebApp {
   private isOnScreen() {
     return this.isInForeground?.() ?? true;
   }
-
-  // * leaves full screen (its own, or its frame's) and minimizes the in-app browser: what is under it is seen
   private giveWay() {
     if(this.body.contains(getFullScreenElement())) {
       cancelFullScreen();
@@ -1601,8 +1569,6 @@ export default class WebApp {
 
   public async init(mountCallback: () => MaybePromise<void>, plainTitle?: string) {
     const managers = bindManagersToSession(this.managers);
-    // * the frame's label is the title as text: an emoji drawn as a picture is none of the header's text. An opener that
-    // * has it already (the tab of the app's page) hands it over
     const [title, label] = await Promise.all([
       (!this.attachMenuBot || !IS_WEB_APP_BROWSER_SUPPORTED) && this.getTitle(false),
       plainTitle ?? this.getTitle(true)
@@ -1619,9 +1585,7 @@ export default class WebApp {
 
     let hasIcon = false;
     this.iconElement = document.createElement('span');
-    /* if(this.webViewOptions.app) {
-
-    } else  */try {
+    try {
       const attachMenuBot = this.attachMenuBot ?? await managers.appAttachMenuBotsManager.getAttachMenuBot(this.webViewOptions.botId);
       if(this.destroyed) {
         return;
@@ -1652,7 +1616,6 @@ export default class WebApp {
     if(this.destroyed) {
       return;
     }
-
 
     const bodyColorFromSettings = themeController.isNight() ? botInfo.app_settings?.background_dark_color : botInfo.app_settings?.background_color;
     const headerColorFromSettings = themeController.isNight() ? botInfo.app_settings?.header_dark_color : botInfo.app_settings?.header_color;
@@ -1689,10 +1652,8 @@ export default class WebApp {
       }
 
       telegramWebView.onMount();
-
-      // * an element outside the document cannot be shown in full screen: the page is in it once it is mounted
+      // Wait until the Mini App is mounted because browsers reject fullscreen requests on detached elements.
       if(this.webViewOptions.fullscreen || this.webViewResultUrl?.pFlags.fullscreen) {
-        // * a browser with no full screen for elements answers as one that refuses it
         Promise.resolve().then(() => this.body.requestFullscreen()).catch((err) => {
           if(this.destroyed) {
             return;

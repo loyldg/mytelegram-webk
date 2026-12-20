@@ -9,14 +9,14 @@ import pause from '@helpers/schedulers/pause';
 import apiManagerProxy from '@lib/apiManagerProxy';
 import {takeEncryptionKeyHandoff} from '@lib/passcode/keyHandoff';
 import EncryptionKeyStore, {importEncryptionKey} from '@lib/passcode/keyStore';
-import LockScreenHotReloadGuardProvider from '@lib/solidjs/lockScreenHotReloadGuardProvider';
+import sessionStorage from '@lib/sessionStorage';
+import rootScope from '@lib/rootScope';
 import StaticUtilityClass from '@lib/staticUtilityClass';
 
 
 export default class PasscodeLockScreenController extends StaticUtilityClass {
   private static mountedElement: HTMLDivElement;
   private static dispose?: () => void;
-  // * a lock waiting for the screen's code: another one asked in that time has nothing left to do
   private static isLocking?: boolean;
 
   private static appStartupDeferred = deferredPromise<void>();
@@ -32,11 +32,12 @@ export default class PasscodeLockScreenController extends StaticUtilityClass {
     const storedBase64Key = takeEncryptionKeyHandoff();
 
     if(storedBase64Key) {
-      const isValid = typeof storedBase64Key === 'string'; // storedEncryptionHash instanceof Array && storedEncryptionHash.every((num) => typeof num === 'number');
+      const isValid = typeof storedBase64Key === 'string';
       if(!isValid) return false;
 
       const keyAsBuffer = new Uint8Array(atob(storedBase64Key).split('').map(c => c.charCodeAt(0)));
       const importedKey = await importEncryptionKey(keyAsBuffer);
+      if(!await sessionStorage.isEncryptedWith(importedKey)) return false;
 
       await apiManagerProxy.invoke('saveEncryptionKey', keyAsBuffer);
       EncryptionKeyStore.save(importedKey);
@@ -80,6 +81,7 @@ export default class PasscodeLockScreenController extends StaticUtilityClass {
     this.isLocking = true;
 
     this.isLocked = true;
+    rootScope.dispatchEventSingle('app_locked');
 
     if(this.appStartupDeferred) {
       this.savedHash = window.location.hash;
@@ -88,10 +90,13 @@ export default class PasscodeLockScreenController extends StaticUtilityClass {
 
     const shouldAnimateIn = !!fromLockIcon;
 
-    const importPasscodeLockScreen = () => import('./passcodeLockScreen');
+    const lockScreenImport = Promise.all([
+      import('./passcodeLockScreen'),
+      import('@lib/solidjs/lockScreenHotReloadGuardProvider')
+    ]);
 
     try {
-      await Promise.race([pause(100), importPasscodeLockScreen()]);
+      await Promise.race([pause(100), lockScreenImport]);
     } finally {
       this.isLocking = false;
     }
@@ -108,7 +113,7 @@ export default class PasscodeLockScreenController extends StaticUtilityClass {
     }
     getOverlayRoot().append(this.mountedElement);
 
-    const {default: PasscodeLockScreen} = await importPasscodeLockScreen();
+    const [{default: PasscodeLockScreen}, {default: LockScreenHotReloadGuardProvider}] = await lockScreenImport;
 
     this.dispose = render(() => (
       <LockScreenHotReloadGuardProvider>
@@ -149,7 +154,6 @@ export default class PasscodeLockScreenController extends StaticUtilityClass {
 
     this.isLocked = false;
     if(this.savedHash) {
-      // window.location.hash = this.savedHash;
       appNavigationController.overrideHash(this.savedHash, true);
     }
 

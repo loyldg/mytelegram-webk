@@ -3,25 +3,26 @@ import {readThreadMemory, sumCanvasBytes} from '@lib/debug/memoryStats';
 import listenMessagePort from '@helpers/listenMessagePort';
 import compositorMessagePort from '@lib/customEmoji/compositorMessagePort';
 import {CUSTOM_EMOJI_FADE_IN_DURATION, CUSTOM_EMOJI_FRAME_INTERVAL} from '@lib/customEmoji/constants';
+import onCanvasRestored from '@helpers/canvas/onCanvasRestored';
 
 type CompositorGroup = {playerReqId: number, textColored: boolean, skipFade: boolean, offsets: number[], fadeStartTime: number, painted: boolean};
-// * a canvas of a renderer: the one it was attached with, over the whole box, or (a box taller than a band,
-// * `@helpers/dom/nearBands`) the one of a band, `top` device pixels below the box's top
-type CompositorTile = {canvas: OffscreenCanvas, context: OffscreenCanvasRenderingContext2D, top: number};
+// `cleared`: blanked on purpose, and left blank by a lost GPU's restore until painted again.
+type CompositorTile = {canvas: OffscreenCanvas, context: OffscreenCanvasRenderingContext2D, top: number, cleared?: boolean};
 type CompositorRenderer = {tiles: CompositorTile[], dpr: number, color: string, fadeEnabled: boolean, groups: Map<DocId, CompositorGroup>, dirty: boolean, suspended: boolean};
 
 const renderers: Map<number, CompositorRenderer> = new Map();
-const latestFrames: Map<number, ImageBitmap> = new Map(); // playerReqId -> latest frame
+type CompositorFrame = ImageBitmap | VideoFrame;
+const latestFrames: Map<number, CompositorFrame> = new Map();
+const isVideoFrame = (frame: CompositorFrame): frame is VideoFrame => (frame as VideoFrame).displayWidth !== undefined;
+const getFrameWidth = (frame: CompositorFrame) => (frame as ImageBitmap).width ?? (frame as VideoFrame).displayWidth;
+const getFrameHeight = (frame: CompositorFrame) => (frame as ImageBitmap).height ?? (frame as VideoFrame).displayHeight;
 const decodePorts: Map<number, MessagePort> = new Map(); // lottie workerId -> port
 
-// sticker path: a lottie item that owns its own OffscreenCanvas(es) 1:1 (the 'canvas' offscreen mode),
-// routed here instead of presenting inside the shared lottie worker. Keyed by the item reqId, which is
-// how its decoded frames arrive over decodePort. Separate from the emoji renderer/group model on purpose.
+// Sticker path: a lottie item owning its own OffscreenCanvas(es) 1:1, keyed by the item reqId its decoded frames arrive with over decodePort. Separate from the emoji renderer/group model on purpose.
 type StickerSurface = {canvas: OffscreenCanvas, context: OffscreenCanvasRenderingContext2D};
 type StickerRenderer = {surfaces: StickerSurface[], color: string, latestFrame?: ImageBitmap};
-const stickerRenderers: Map<number, StickerRenderer> = new Map(); // lottie item reqId -> sticker surface(s)
+const stickerRenderers: Map<number, StickerRenderer> = new Map();
 
-// mirrors the shared lottie worker's paintStaged(): draw the frame 1:1, then optional color tint
 const paintSticker = (sticker: StickerRenderer) => {
   const {latestFrame, color} = sticker;
   if(!latestFrame) {
@@ -61,7 +62,6 @@ const isPlayerReferenced = (playerReqId: number) => {
   return referenced;
 };
 
-// without this, dead players' last bitmaps accumulate for the tab's lifetime
 const releasePlayerFrameIfOrphan = (playerReqId: number) => {
   if(isPlayerReferenced(playerReqId)) {
     return;
@@ -77,12 +77,24 @@ const clearTiles = (tiles: CompositorTile[]) => {
   }
 };
 
-const makeTile = (canvas: OffscreenCanvas): CompositorTile => ({canvas, context: canvas.getContext('2d'), top: 0});
+const makeTile = (rendererId: number, canvas: OffscreenCanvas): CompositorTile => {
+  const tile: CompositorTile = {canvas, context: canvas.getContext('2d'), top: 0};
+  // A lost GPU empties it, and emoji held still send no frame to draw them again: drawn with the frames kept here.
+  onCanvasRestored([canvas], () => withRenderer(rendererId, (renderer) => {
+    if(!tile.cleared && renderer.tiles.includes(tile)) {
+      paintRenderer(rendererId, renderer, [tile]);
+    }
+  }));
 
-// the exact op sequence of the UI renderer paint (customEmoji/renderer.ts render()) minus DOM, on its canvases or
-// (`tiles`) some of them; returns whether a fade is still in progress (so the flush loop keeps repainting for alpha)
+  return tile;
+};
+
 const paintRenderer = (rendererId: number, renderer: CompositorRenderer, tiles = renderer.tiles) => {
   const {dpr} = renderer;
+  for(const tile of tiles) {
+    tile.cleared = false;
+  }
+
   clearTiles(tiles);
 
   let fading = false;
@@ -100,7 +112,7 @@ const paintRenderer = (rendererId: number, renderer: CompositorRenderer, tiles =
     let alpha = 1;
     if(!group.skipFade && renderer.fadeEnabled) {
       if(!group.fadeStartTime) {
-        group.fadeStartTime = now; // start the fade on first paint
+        group.fadeStartTime = now;
       }
 
       alpha = Math.min(1, (now - group.fadeStartTime) / CUSTOM_EMOJI_FADE_IN_DURATION);
@@ -113,16 +125,16 @@ const paintRenderer = (rendererId: number, renderer: CompositorRenderer, tiles =
     for(let i = 0; i < group.offsets.length; i += 3) {
       const top = Math.round(group.offsets[i] * dpr);
       const left = Math.round(group.offsets[i + 1] * dpr);
-      let frameWidth = frame.width;
-      let frameHeight = frame.height;
+      let frameWidth = getFrameWidth(frame);
+      let frameHeight = getFrameHeight(frame);
 
       const elementWidth = Math.round(group.offsets[i + 2] * dpr);
       if(elementWidth !== frameWidth) {
+        // Unlike Lottie frames, video frames need not be square.
+        frameHeight = isVideoFrame(frame) ? Math.round(elementWidth * frameHeight / frameWidth) : elementWidth;
         frameWidth = elementWidth;
-        frameHeight = elementWidth;
       }
 
-      // * on every canvas it is in: an emoji on the line between two bands is on both
       for(const {canvas, context, top: tileTop} of tiles) {
         const y = top - tileTop;
         if(left < 0 || left > canvas.width - frameWidth || y >= canvas.height || y + frameHeight <= 0) {
@@ -149,7 +161,7 @@ const paintRenderer = (rendererId: number, renderer: CompositorRenderer, tiles =
     // * only where it was drawn: a paint of the bands that come near may not reach it, and its placeholders are what
     // * shows it until one does
     if(drawn && !group.painted && alpha >= 1) {
-      group.painted = true; // one-shot; fires once the group is fully faded in (immediately when skipFade / fade disabled). re-armed by resetFade
+      group.painted = true;
       compositorMessagePort.invokeVoid('groupPainted', {rendererId, groupId});
     }
   }
@@ -167,12 +179,12 @@ const flush = () => {
     }
 
     const fading = paintRenderer(rendererId, renderer);
-    renderer.dirty = fading; // keep fading renderers dirty so alpha animates even when frames pause
+    renderer.dirty = fading;
     anyFading ||= fading;
   }
 
   if(anyFading) {
-    scheduleFlush(); // re-arm while anything is dirty, self-stop otherwise
+    scheduleFlush();
   }
 };
 
@@ -181,17 +193,12 @@ const scheduleFlush = () => {
     return;
   }
 
-  // single coalescing timer; no rAF anywhere (timer discipline matches the lottie workers)
   flushTimeout = setTimeout(flush, CUSTOM_EMOJI_FRAME_INTERVAL) as any as number;
 };
 
-// * resizing clears the canvas, and the flush that draws it again is a frame away - the emoji
-// * would blink out in between. What is on it is carried over into the new box instead, so the
-// * flush replaces a picture rather than filling a hole. It keeps its own size, from the corner
-// * the offsets are measured from: the emoji stay where they were for that one frame instead of
-// * being scaled with the box - a box that grows a little every frame (a details opening) would
-// * have them riding up and down with it. Not for a band's canvas that comes near the screen, which is drawn at once, nor
-// * for one that leaves it (a pixel, it shows nothing)
+// Resizing clears the canvas and the flush that redraws it is a frame away, so what is on it is carried over into the new box at its own size
+// from the offsets' corner (not scaled: a box growing a little every frame would have the emoji riding up and down). Not for a band's canvas
+// that comes near the screen (drawn at once), nor one that leaves it (a pixel).
 const resizeTile = ({canvas, context}: CompositorTile, width: number, height: number, carry: boolean) => {
   const {width: oldWidth, height: oldHeight} = canvas;
   if(oldWidth === width && oldHeight === height) {
@@ -212,39 +219,42 @@ const resizeTile = ({canvas, context}: CompositorTile, width: number, height: nu
   }
 };
 
+const takeFrame = (reqId: number, frame: CompositorFrame) => {
+  latestFrames.get(reqId)?.close?.();
+
+  let dirty = false;
+  forEachRendererReferencing(reqId, (renderer) => {
+    renderer.dirty = dirty = true;
+  });
+
+  if(!dirty) {
+    // No group references the player: a trailing in-flight frame racing a detach (the decode ports have no FIFO with the RPC port) or an early
+    // frame before attachGroup; nothing would close the bitmap.
+    frame.close?.();
+    latestFrames.delete(reqId);
+    return;
+  }
+
+  latestFrames.set(reqId, frame);
+  scheduleFlush();
+};
+
 const onDecodedFrame = ({data}: MessageEvent<{reqId: number, frame: ImageBitmap}>) => {
   const sticker = stickerRenderers.get(data.reqId);
   if(sticker) {
     sticker.latestFrame?.close?.();
     sticker.latestFrame = data.frame;
-    paintSticker(sticker); // dedicated worker => same-process placeholder present, no cross-process frame sink
+    paintSticker(sticker);
     return;
   }
 
-  latestFrames.get(data.reqId)?.close?.();
-
-  let dirty = false;
-  forEachRendererReferencing(data.reqId, (renderer) => {
-    renderer.dirty = dirty = true;
-  });
-
-  if(!dirty) {
-    // no group references the player: either a trailing in-flight frame racing a detach
-    // (the decode ports have no FIFO with the RPC port) or an early frame before attachGroup -
-    // nothing would ever close the bitmap, and a live player posts the next one within ~16 ms
-    data.frame.close?.();
-    latestFrames.delete(data.reqId);
-    return;
-  }
-
-  latestFrames.set(data.reqId, data.frame);
-  scheduleFlush();
+  takeFrame(data.reqId, data.frame);
 };
 
 compositorMessagePort.addMultipleEventsListeners({
   attachRenderer: ({rendererId, canvas, dpr, fadeEnabled}) => {
     renderers.set(rendererId, {
-      tiles: [makeTile(canvas)],
+      tiles: [makeTile(rendererId, canvas)],
       dpr,
       color: undefined,
       fadeEnabled,
@@ -261,15 +271,13 @@ compositorMessagePort.addMultipleEventsListeners({
     }
   }),
 
-  // * one canvas over the box, or (`tiles`) one a band: the first is the one the renderer was attached with, one that
-  // * comes later comes with the first size it is given, and the last ones go with a box that shrank
   resizeRenderer: ({rendererId, width, height, tiles}) => withRenderer(rendererId, (renderer) => {
     const sizes = tiles || [{top: 0, width, height}];
     renderer.tiles.length = sizes.length;
     const shown: CompositorTile[] = [];
     sizes.forEach((size, index) => {
       if(size.canvas) {
-        renderer.tiles[index] = makeTile(size.canvas);
+        renderer.tiles[index] = makeTile(rendererId, size.canvas);
       }
 
       const tile = renderer.tiles[index];
@@ -280,8 +288,7 @@ compositorMessagePort.addMultipleEventsListeners({
       resizeTile(tile, size.width, size.height, !parked && !comes);
     });
 
-    // * a band that comes near is drawn in the task that shows it, with what the renderer has - even one held still,
-    // * which would otherwise lack its picture until its emoji play again: only that band then, the others keep theirs
+    // A band that comes near is drawn in the task that shows it, even one held still, which would otherwise lack its picture until its emoji play again.
     if(shown.length && !renderer.suspended) {
       renderer.dirty = paintRenderer(rendererId, renderer);
     } else {
@@ -305,9 +312,7 @@ compositorMessagePort.addMultipleEventsListeners({
   attachGroup: ({rendererId, groupId, playerReqId, textColored, skipFade}) => withRenderer(rendererId, (renderer) => {
     const existing = renderer.groups.get(groupId);
     if(existing) {
-      // re-attach (reactions re-render, instantView shared renderer): preserve offsets and
-      // fadeStartTime so a visible group neither blanks nor re-fades; reset only painted
-      // so groupPainted re-arms
+      // Re-attach (reactions re-render, instantView shared renderer): keep offsets and fadeStartTime so a visible group neither blanks nor re-fades; reset only painted.
       const previousPlayerReqId = existing.playerReqId;
       existing.playerReqId = playerReqId;
       existing.textColored = textColored;
@@ -329,10 +334,7 @@ compositorMessagePort.addMultipleEventsListeners({
     });
   }),
 
-  // The player died globally (sent when its last synced-player middleware drops): every renderer's
-  // groups still drawing it go, or they would keep its last bitmap until those renderers detach
-  // entirely. Keyed by the player, not by a renderer: the one that let it go may be gone by then, as
-  // the release waits a moment for another element to take the player over.
+  // Keyed by the player, not a renderer: the one that let it go may be gone by then, as the release waits a moment for another element to take it over.
   detachPlayer: ({playerReqId}) => {
     for(const renderer of renderers.values()) {
       for(const [groupId, group] of renderer.groups) {
@@ -347,6 +349,8 @@ compositorMessagePort.addMultipleEventsListeners({
     scheduleFlush();
   },
 
+  videoFrame: ({playerReqId, frame}) => takeFrame(playerReqId, frame),
+
   resetFade: ({rendererId, groupId}) => {
     const group = renderers.get(rendererId)?.groups.get(groupId);
     if(!group) {
@@ -354,7 +358,7 @@ compositorMessagePort.addMultipleEventsListeners({
     }
 
     group.fadeStartTime = 0;
-    group.painted = false; // fades + notifies again on viewport re-entry
+    group.painted = false;
   },
 
   setOffsets: ({batch}) => {
@@ -367,7 +371,7 @@ compositorMessagePort.addMultipleEventsListeners({
       for(const {groupId, offsets} of groups) {
         const group = renderer.groups.get(groupId);
         if(group) {
-          group.offsets = offsets; // empty array => group not painted
+          group.offsets = offsets;
         }
       }
 
@@ -380,24 +384,30 @@ compositorMessagePort.addMultipleEventsListeners({
   clearRenderer: ({rendererId}) => withRenderer(rendererId, (renderer) => {
     clearTiles(renderer.tiles);
     renderer.dirty = false;
+    for(const tile of renderer.tiles) {
+      tile.cleared = true;
+    }
   }),
 
-  // legacy freeze parity for "every element paused but still on-screen" (groups keep their
-  // offsets): a synced player shared with a playing surface (emoji-set popup over the panel)
-  // keeps delivering frames - hold the last painted pixels and defer repaints until resume
+  // A synced player shared with a playing surface (emoji-set popup over the panel) keeps delivering frames: hold the last painted pixels and defer repaints until resume.
   suspendRenderer: ({rendererId, suspended}) => withRenderer(rendererId, (renderer) => {
     renderer.suspended = suspended;
-    if(!suspended && renderer.dirty) { // catch up to the frames that arrived while frozen
+    if(!suspended && renderer.dirty) {
       scheduleFlush();
     }
   }),
 
   attachSticker: ({reqId, canvases, color}) => {
-    stickerRenderers.get(reqId)?.latestFrame?.close?.(); // defensive: never leak a prior frame on re-attach
+    stickerRenderers.get(reqId)?.latestFrame?.close?.();
     const surfaces = canvases.map((canvas) => ({canvas, context: canvas.getContext('2d')}));
     const sticker: StickerRenderer = {surfaces, color};
     stickerRenderers.set(reqId, sticker);
-    paintSticker(sticker); // paint immediately if a frame is already staged (re-attach); no-op otherwise
+    onCanvasRestored(canvases, () => {
+      if(stickerRenderers.get(reqId) === sticker) {
+        paintSticker(sticker);
+      }
+    });
+    paintSticker(sticker);
   },
 
   detachSticker: ({reqId}) => {
@@ -416,7 +426,7 @@ compositorMessagePort.addMultipleEventsListeners({
       return;
     }
 
-    for(const {canvas} of sticker.surfaces) { // writing width/height clears the canvas
+    for(const {canvas} of sticker.surfaces) {
       canvas.width = width;
       canvas.height = height;
     }
@@ -436,7 +446,7 @@ compositorMessagePort.addMultipleEventsListeners({
 
   presentSticker: ({reqId}) => {
     const sticker = stickerRenderers.get(reqId);
-    if(sticker) { // re-blit the staged frame - a commit made while the placeholder was detached can be lost
+    if(sticker) {
       paintSticker(sticker);
     }
   },
@@ -453,7 +463,7 @@ compositorMessagePort.addMultipleEventsListeners({
       stickerBytes += sumCanvasBytes(sticker.surfaces.map(({canvas}) => canvas));
     }
 
-    frameBytes = sumCanvasBytes(latestFrames.values());
+    frameBytes = sumCanvasBytes([...latestFrames.values()].map((frame) => ({width: getFrameWidth(frame), height: getFrameHeight(frame)})));
 
     return readThreadMemory('compositor', {
       renderers: renderers.size,

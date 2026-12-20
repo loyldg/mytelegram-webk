@@ -1,5 +1,6 @@
+import setAriaDisabled from '@helpers/dom/setAriaDisabled';
 import {Portal, render} from 'solid-js/web';
-import {getOverlayRoot, nodeWindowTimeout} from '@helpers/appWindow';
+import {bindActiveWindowListener, doubleNodeFrame, getOverlayRoot, nodeWindowTimeout, onBeforeAppWindowChange} from '@helpers/appWindow';
 import {createStore} from 'solid-js/store';
 
 import type Chat from '@components/chat/chat';
@@ -15,24 +16,29 @@ import setInnerHTML from '@helpers/dom/setInnerHTML';
 import SendContextMenu, {mountSendMenu} from '@components/chat/sendContextMenu';
 import {createPosterFromMedia, createPosterFromVideo} from '@helpers/createPoster';
 import {MyDocument} from '@appManagers/appDocsManager';
-import {i18n, LangPackKey} from '@lib/langPack';
+import I18n, {i18n, LangPackKey} from '@lib/langPack';
 import calcImageInBox from '@helpers/calcImageInBox';
 import placeCaretAtEnd from '@helpers/dom/placeCaretAtEnd';
 import IS_TOUCH_SUPPORTED from '@environment/touchSupport';
-import {shouldPreserveKeyboardFocus} from '@helpers/dom/isKeyboardControl';
+import {isModifierKey, shouldPreserveKeyboardFocus} from '@helpers/dom/isKeyboardControl';
+import Tabs from '@components/tabs';
+import createListGlide from '@helpers/dom/createListGlide';
+import moveArrayItem from '@helpers/array/moveArrayItem';
+import getVerticalVisibilityAdjustment from '@helpers/dom/getVerticalVisibilityAdjustment';
+import createAppWindowIntersectionObserver, {AppWindowIntersectionObserver} from '@helpers/dom/createAppWindowIntersectionObserver';
 import Modes from '@config/modes';
 import {attachClickEvent} from '@helpers/dom/clickEvent';
 import MEDIA_MIME_TYPES_SUPPORTED from '@environment/mediaMimeTypesSupport';
 import getGifDuration from '@helpers/getGifDuration';
 import gifToVideo, {canConvertGifToVideo, canConvertGifToVideoSync} from '@helpers/gifToVideo';
-import movToVideo, {isConvertibleMov} from '@helpers/movToVideo';
+import movToVideo, {isConvertibleMov, MovVideoInfo} from '@helpers/movToVideo';
 import getFileMimeType, {normalizeFileMimeType} from '@helpers/files/getFileMimeType';
 import deferredPromise from '@helpers/cancellablePromise';
 import {ObjectURLScope} from '@helpers/objectUrl';
 import noop from '@helpers/noop';
 import toHHMMSS from '@helpers/string/toHHMMSS';
 import createVideo from '@helpers/dom/createVideo';
-import prepareAlbum from '@components/prepareAlbum';
+import prepareAlbum, {resetAlbumItemCorners} from '@components/prepareAlbum';
 import {makeMediaSize} from '@helpers/mediaSize';
 import {ThumbCache} from '@lib/storages/thumbs';
 import onMediaLoad from '@helpers/onMediaLoad';
@@ -42,6 +48,8 @@ import wrapDocument from '@components/wrappers/document';
 import wrapVideo from '@components/wrappers/video';
 import wrapMediaSpoiler, {
   concealMediaSpoilerWithAnimation,
+  destroyMediaSpoiler,
+  isMediaSpoilerRevealed,
   toggleMediaSpoiler
 } from '@components/wrappers/mediaSpoiler';
 import {MiddlewareHelper} from '@helpers/middleware';
@@ -49,7 +57,7 @@ import animationIntersector, {AnimationItemGroup} from '@components/animationInt
 import scaleMediaElement from '@helpers/canvas/scaleMediaElement';
 import photoUploadPreparation, {encodePreparedPhoto, isValidPhotoDimensions, PHOTO_COMPRESSED_QUALITY, PHOTO_HEAVY_BYTES} from '@helpers/canvas/photoUploadPreparation';
 import {isAnimatedWebp} from '@lib/webp/container';
-import {doubleRaf, fastRafPromise} from '@helpers/schedulers';
+import {fastRafPromise} from '@helpers/schedulers';
 import defineNotNumerableProperties from '@helpers/object/defineNotNumerableProperties';
 import {DocumentAttribute, DraftMessage, MessageEntity, Photo, PhotoSize} from '@layer';
 import {getPreviewBytesFromURL} from '@helpers/bytes/getPreviewURLFromBytes';
@@ -71,8 +79,10 @@ import draftTextWithEntities from '@lib/richTextProcessor/draftTextWithEntities'
 import type {LocalTextWithEntities} from '@types';
 import getRichValueWithCaret from '@helpers/dom/getRichValueWithCaret';
 import {ChatType} from '@components/chat/chatType';
+import {type ChatTarget, getChatTarget, isSameChatTarget} from '@components/chat/chatTarget';
+import type {AppManagers} from '@lib/managers';
 import pause from '@helpers/schedulers/pause';
-import {Accessor, createMemo, createRoot, createSignal, onCleanup, onMount, Setter, Signal, useContext} from 'solid-js';
+import {Accessor, createMemo, createRoot, createSignal, createUniqueId, onCleanup, onMount, Setter, Signal, useContext} from 'solid-js';
 import SelectedEffect from '@components/chat/selectedEffect';
 import {unwrapSolidElement} from '@helpers/solid/wrapSolidComponent';
 import showMakePaidPopup from '@components/popups/makePaid';
@@ -91,17 +101,26 @@ import {MAX_EDITABLE_VIDEO_SIZE, supportsVideoEncoding} from '@components/mediaE
 import {animateValue} from '@helpers/animateValue';
 import {lerp} from '@helpers/lerp';
 import {attachContextMenuListener} from '@helpers/dom/attachContextMenuListener';
+import {getFocusableElements} from '@helpers/dom/focusTrap';
+import positionElementByIndex from '@helpers/dom/positionElementByIndex';
 import cancelEvent from '@helpers/dom/cancelEvent';
 import ButtonMenu, {ButtonMenuItemOptionsVerifiable} from '@components/buttonMenu';
 import contextMenuController from '@helpers/contextMenuController';
 import createContextMenu from '@helpers/dom/createContextMenu';
-import {positionMenuTrigger} from '@helpers/positionMenu';
+import {fitFloatingMenuToWindow, FloatingMenuDirection, positionFloatingMenu} from '@helpers/positionMenu';
 import {makeDateFromTimestamp} from '@helpers/date/makeDateFromTimestamp';
 import Section from '@components/section';
 import {canAddMultipleRichMessageMedia, isVisualRichMessageMimeType} from '@helpers/files/richMessageMediaInsertPolicy';
 import classNames from '@helpers/string/classNames';
 import {wrapAsyncClickHandler} from '@helpers/wrapAsyncClickHandler';
 import {ScrollableContextValue} from '@components/scrollable2';
+import Sortable, {PRESSABLE_DRAG_THRESHOLD} from '@helpers/dom/sortable';
+import getSortableRun from '@helpers/dom/sortableRun';
+import reorderByKey from '@helpers/dom/reorderByKey';
+import reorderIndexes from '@helpers/array/reorderIndexes';
+import putInOrder from '@helpers/array/putInOrder';
+import filterUnique from '@helpers/array/filterUnique';
+import {STANDARD_TRANSITION_EASING, STANDARD_TRANSITION_IN_TIME} from '@helpers/standardTransition';
 
 type SendFileParams = SendFileDetails & {
   file?: File | MyDocument,
@@ -113,7 +132,6 @@ type SendFileParams = SendFileDetails & {
   editResult?: MediaEditorFinalResult
 };
 
-// * what the sender chose for a file (a spoiler, an edit), as Send found it
 type ChosenAtSend = {
   spoiler: boolean,
   editResult: MediaEditorFinalResult
@@ -156,8 +174,12 @@ export type NewMediaPopupHandle = {
 };
 
 let currentPopup: NewMediaPopupHandle;
-
 const MAX_WIDTH = 400 - 16;
+const ALBUM_SPACING = 2;
+
+const MEDIA_ITEM_SELECTOR = '.popup-item-media';
+const ITEM_MOVE_TIMING: KeyframeAnimationOptions = {duration: STANDARD_TRANSITION_IN_TIME, easing: STANDARD_TRANSITION_EASING};
+const CORNERS = ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'] as const;
 
 type MediaTitleKind = 'gif' | 'photo' | 'video' | 'file';
 
@@ -204,21 +226,31 @@ export async function canSendNewMedia({peerId, onlyVisible, threadId}: {peerId?:
   return out;
 }
 
-/**
- * A file of no bytes is left out, with the first such one named, as tdesktop does: nothing of it can be uploaded
- * (the server takes no empty part)
- */
+// The server rejects empty upload parts, so a zero-byte attachment cannot be sent.
 function dropEmptyFiles(files: File[]) {
   const empty = files.find((file) => !file.size);
   if(!empty) {
     return files;
   }
 
-  // * a name of either direction, kept apart from the sentence around it
   const name = document.createElement('span');
   setInnerHTML(name, empty.name);
   toastNew({langPackKey: 'Attach.FileEmpty', langPackArguments: [name]});
   return files.filter((file) => file.size);
+}
+
+function handDraftBack(
+  chat: Chat,
+  openedTarget: ChatTarget,
+  draft: DraftMessage.draftMessage,
+  isDraft: boolean,
+  managers: Pick<AppManagers, 'appDraftsManager'>
+) {
+  if(isSameChatTarget(chat, openedTarget)) {
+    chat.input.setDraft(draft, false, true);
+  } else if(isDraft) {
+    void managers.appDraftsManager.syncDraft({...openedTarget, localDraft: draft, onlyOverEmpty: true});
+  }
 }
 
 export default function showNewMediaPopup(
@@ -231,8 +263,10 @@ export default function showNewMediaPopup(
   richMessageInsert?: RichMessageMediaInsertOptions
 ) {
   let context: PopupContextValue;
+  // Chat.setPeer changes the chat's ids in place, so capture the target before the popup starts setting up.
+  const openedTarget = getChatTarget(chat);
 
-  const [show, setShow] = createSignal(false); // opens once the files have rendered
+  const [show, setShow] = createSignal(false);
   const [titleContent, setTitleContent] = createSignal<HTMLElement>();
   const [menuEl, setMenuEl] = createSignal<HTMLElement>();
   const [captionScrolled, setCaptionScrolled] = createSignal(false);
@@ -248,7 +282,6 @@ export default function showNewMediaPopup(
   const actionsMenuListenerSetter = new ListenerSetter();
   const closeCallbacks: (() => void)[] = [];
 
-  // the caption's send button lives inside the message input, not in the header
   const btnConfirm = document.createElement('button');
   btnConfirm.classList.add('btn-primary', 'btn-color-primary');
 
@@ -269,19 +302,44 @@ export default function showNewMediaPopup(
   let activeActionsMenu: HTMLElement;
   let canShowActions = false;
   let isMediaEditorOpen = false;
+  let layoutMiddlewareHelper: MiddlewareHelper;
+  let mediaSortable: Sortable;
+  let filesSortables: Sortable[] = [];
+  let fileSectionLists: HTMLElement[] = [];
+  const fileGlides = new WeakMap<HTMLElement, ReturnType<typeof createListGlide>>();
+  let sendsUnderWay = 0;
+  let lastRender = 0, laidOutRender = 0;
+  const replacedByEarlierRenders: (() => void)[] = [];
+  const itemMoves = new Set<Animation>();
+  const spoilerRequests = new WeakMap<SendFileParams, number>();
+  // Keep the file mapping for superseded items too. A drop can arrive after a render has replaced its item.
+  const itemFiles = new WeakMap<HTMLElement, File>();
+  const sortingLists = new Set<HTMLElement>();
+  // * the size each item's spoiler is drawn for (getItemLayoutSize), and the redraw it is under for another: by its
+  // * identity, as one size can be asked for again while an older redraw for it still runs
+  const spoilerSizes = new WeakMap<SendFileParams, string>();
+  const spoilerRedraws = new WeakMap<SendFileParams, {size: string}>();
+  // * the files put under a spoiler: by the file, as an item made anew (a render that overlaps another) has no spoiler
+  // * of its own yet to tell it by
+  const spoileredFiles = new WeakSet<SendFileParams['file']>();
+  let touchedItem: HTMLElement;
+  let staleSpoilersObserver: AppWindowIntersectionObserver;
+  let revealedItem: HTMLElement;
+  let refocusedFile: SendFileParams['file'];
+  let moveStatus: HTMLElement;
+  const renderKeys = new WeakMap<SendFileParams, ReturnType<typeof getRenderKey>>();
+  const placeholders = new WeakSet<SendFileParams>();
 
   const cachedMediaEditorFiles = new WeakMap<Blob, File>;
   const pendingEditResults = new WeakMap<File, MediaEditorFinalResult>;
   const convertedFiles = new WeakMap<File, {file: File, width: number, height: number, duration: number}>;
   const failedConversions = new WeakSet<File>;
-  // * images whose sides the server takes for no photo's (isValidPhotoDimensions), and animations: files, whatever is
-  // * chosen
   const notPhotoFiles = new WeakSet<File | MyDocument>;
   // * images being told by their headers, an animation from a still picture, and GIFs until their conversion to a video
   // * is under way: what they go as is not known yet. A few bytes read each, so Send is not locked for them - a lock
   // * would blink on every image added - it sends nothing
   const pendingAnimationChecks = new Set<Promise<boolean>>;
-  const fileConversions = new Map<File, {promise: Promise<void>, progress: Signal<number>, info: Promise<{width: number, height: number} | undefined>}>;
+  const fileConversions = new Map<File, {promise: Promise<void>, progress: Signal<number>, info: Promise<MovVideoInfo | undefined>}>;
   // * heavy work (conversions) waits for this so it doesn't jank the open animation
   const openAnimationDeferred = deferredPromise<void>();
 
@@ -306,7 +364,7 @@ export default function showNewMediaPopup(
     toastNew({langPackKey: 'Ephemeral.SingleAttachment'});
   }
 
-  const files: File[] = dropEmptyFiles(inputFiles.map((inputFile) => {
+  const files: File[] = filterUnique(dropEmptyFiles(inputFiles.map((inputFile) => {
     // The {file, editResult} wrapper is the only variant carrying a `file` field; everything else
     // is a plain File. Cross-realm-safe (a Document PiP window's File isn't `instanceof` the main File).
     if(!('file' in inputFile)) {
@@ -315,12 +373,14 @@ export default function showNewMediaPopup(
     const file = normalizeFileMimeType(inputFile.file);
     pendingEditResults.set(file, inputFile.editResult);
     return file;
-  }));
+  })));
 
-  // * every file given was empty: there is nothing to send
   if(inputFiles.length && !files.length) {
     return;
   }
+
+  // no dictation runs into the field behind the popup until the popup is sure to open
+  const releaseDictation = chat.input?.holdDictationForHandOff();
 
   canConvertGifToVideo(); // warm up the memo for the sync reads
 
@@ -332,7 +392,6 @@ export default function showNewMediaPopup(
       starsAmount: chat.starsAmount || 0
     });
 
-    // * the caption is a message of its own only when the files go out in several batches (see performSend)
     const shouldCountMessage = () => +store.hasMessage * +store.isSplit;
     const totalMessages = createMemo(() => +shouldCountMessage() + store.attachedFiles);
     const totalStars = createMemo(() => store.starsAmount * totalMessages());
@@ -366,7 +425,6 @@ export default function showNewMediaPopup(
     const btnMenu = ButtonMenuToggle({
       listenerSetter,
       direction: 'bottom-left',
-      // * nothing of the popup changes while a send is on its way: it sends what Send found, and closes once it has
       canOpen: () => !send.isPending(),
       buttons: [{
         icon: 'plusround',
@@ -478,7 +536,7 @@ export default function showNewMediaPopup(
     setMenuEl(btnMenu);
 
     let draft: LocalTextWithEntities;
-    if(!ignoreInputValue) {
+    if(!ignoreInputValue && isSameChatTarget(chat, openedTarget)) {
       const currentDraft = chat.input.getCurrentInputAsDraft();
       if(currentDraft?.rich_message) {
         // A media caption cannot carry rich_message. Keep the document in the composer.
@@ -489,7 +547,11 @@ export default function showNewMediaPopup(
         // * the field takes the draft silently, so onInput below never reports it
         starsState.set({hasMessage: !!draft.text.trim()});
 
+        const isDraft = !chat.input.editMsgId;
         chat.input.messageInputField.value = '';
+        closeCallbacks.push(() => {
+          if(wasDraft) handDraftBack(chat, openedTarget, wasDraft, isDraft, context.managers);
+        });
       }
     }
 
@@ -524,6 +586,93 @@ export default function showNewMediaPopup(
 
     listenerSetter.add(scrollableEl)('scroll', onScroll);
     listenerSetter.add(scrollableEl)('scroll', followActiveActionsMenu);
+    // * the items' moves to their places run on the timeline of the window they are in: one leaving it (a Document PiP
+    // * window closed) ends them there, at their places, or they would hold the next reorder back. So do the files' rows
+    context.middlewareHelper.get().onDestroy(onBeforeAppWindowChange(() => {
+      itemMoves.forEach((animation) => animation.finish());
+      fileSectionLists.forEach((section) => fileGlides.get(section)?.finish());
+    }));
+
+    if(Modes.a11y) {
+      const forgetRefocus = () => {
+        refocusedFile = undefined;
+      };
+      const middleware = context.middlewareHelper.get();
+      middleware.onDestroy(bindActiveWindowListener((win) => win.document, 'keydown', (e) => {
+        if(!isModifierKey(e)) {
+          forgetRefocus();
+        }
+      }, {capture: true}));
+      middleware.onDestroy(bindActiveWindowListener((win) => win.document, 'pointerdown', forgetRefocus, {capture: true}));
+
+      moveStatus = document.createElement('div');
+      moveStatus.classList.add('sr-only');
+      moveStatus.setAttribute('role', 'status');
+      bodyEl.append(moveStatus);
+    }
+
+    mediaSortable = createItemsSortable({
+      list: mediaContainer,
+      middleware: context.middlewareHelper.get(),
+      axis: 'cells',
+      itemSelector: MEDIA_ITEM_SELECTOR,
+      onPickUp: () => hideActiveActionsMenu(),
+      onSort: (_prevIdx, _newIdx, {items, from, to, element, rect}) => {
+        moveItem(items, from, to, {dropped: {element, rect}});
+      }
+    });
+    listenerSetter.add(mediaContainer)('keydown', onReorderKeyDown);
+    // * nor a drag of the browser's own, of an image in an item: Firefox takes the gesture from the sorting for it; nor
+    // * the browser's menu of a picture held (Android), which takes the long press that picks an item up. A menu the
+    // * keyboard asks for is not the browser's (attachContextMenuListener)
+    // * Both only where a drag can take the item up: one with nowhere to go keeps what the browser does with it
+    const isSortableMedia = (target: HTMLElement) => {
+      const item = target.closest<HTMLElement>('.popup-item');
+      return target.matches('img, video, canvas') && item && hasOrder() && getItemRun(item).length > 1;
+    };
+    listenerSetter.add(mediaContainer)('dragstart', (e) => {
+      if(isSortableMedia(e.target as HTMLElement)) {
+        cancelEvent(e);
+      }
+    });
+    // * a touch on a spoiler's cover loses its end with the cover, taken out of the document as the touch is held
+    // * (revealed, taken off, drawn anew): that end goes to what it touched, so the drag, under way or to be, ends then
+    let coverObserver: MutationObserver;
+    listenerSetter.add(mediaContainer)('touchstart', (e) => {
+      touchedItem = (e.target as Element).closest?.<HTMLElement>('.popup-item');
+      coverObserver?.disconnect();
+      const cover = (e.target as Element).closest?.('.media-spoiler-container');
+      if(cover?.parentElement) {
+        coverObserver = new MutationObserver(() => {
+          if(!cover.isConnected) {
+            coverObserver.disconnect();
+            mediaSortable?.cancel();
+          }
+        });
+        coverObserver.observe(cover.parentElement, {childList: true});
+      }
+    }, {passive: true});
+    const onTouchEnd = (e: TouchEvent) => {
+      if(e.touches.length) {
+        return;
+      }
+
+      coverObserver?.disconnect();
+      touchedItem = undefined;
+    };
+    const touchesMiddleware = context.middlewareHelper.get();
+    touchesMiddleware.onDestroy(bindActiveWindowListener((win) => win.document, 'touchend', onTouchEnd, {capture: true, passive: true}));
+    touchesMiddleware.onDestroy(bindActiveWindowListener((win) => win.document, 'touchcancel', onTouchEnd, {capture: true, passive: true}));
+    touchesMiddleware.onDestroy(() => coverObserver?.disconnect());
+    listenerSetter.add(mediaContainer)('contextmenu', (e) => {
+      // * told by the event, else by a touch still down on the item (some browsers give a touch's menu no pointer type,
+      // * and a touch screen's mouse a right click too: one after the touch has lifted, or elsewhere, is the mouse's)
+      const pointerType = (e as PointerEvent).pointerType;
+      const isTouch = pointerType ? pointerType === 'touch' : !!touchedItem?.contains(e.target as Node);
+      if(e.isTrusted && isTouch && isSortableMedia(e.target as HTMLElement)) {
+        e.preventDefault();
+      }
+    });
 
     if(chat.input.editMessage) {
       willAttach.invertMedia = chat.input.editMessage.pFlags?.invert_media;
@@ -555,7 +704,7 @@ export default function showNewMediaPopup(
               icon: 'schedule',
               onClick: () => {
                 const editMessage = chat.input.editMessage;
-                chat.input.scheduleSending(
+                scheduleSend(
                   () => send(true),
                   editMessage?.date ? makeDateFromTimestamp(editMessage.date) : undefined,
                   editMessage?.schedule_repeat_period
@@ -570,7 +719,6 @@ export default function showNewMediaPopup(
           mountSendMenu(element, btnConfirm, 'top-left', middleware);
 
           await fastRafPromise();
-          // * nor once a send is on its way: the time it sets would go with that send
           if(!middleware() || send.isPending()) {
             element.remove();
             return;
@@ -601,7 +749,7 @@ export default function showNewMediaPopup(
           send();
         },
         onScheduleClick: () => {
-          chat.input.scheduleSending(() => {
+          scheduleSend(() => {
             send();
           });
         },
@@ -634,15 +782,12 @@ export default function showNewMediaPopup(
   }
 
   function canConvertMov(file: File | MyDocument): file is File {
-    // cross-realm-safe `instanceof File` (a Document PiP window's File isn't `instanceof` the main
-    // File): a File is the only variant carrying `lastModified`; no MyDocument variant has it.
+    // Use lastModified to recognize a File across windows. A Document PiP File can fail instanceof File.
     return 'lastModified' in file &&
       isConvertibleMov(file) &&
       !failedConversions.has(file);
   }
 
-  // * a convertible .mov counts as media right away — it becomes an mp4 video
-  // * by send time, even in browsers that can't play video/quicktime natively
   function isMediaFile(file: File | MyDocument) {
     return !notPhotoFiles.has(file) && (MEDIA_MIME_TYPES_SUPPORTED.has(getFileMimeType(file)) || canConvertMov(file));
   }
@@ -714,14 +859,13 @@ export default function showNewMediaPopup(
 
   function setUnlockPlaceholders() {
     const {stars} = willAttach;
+    const className = 'extended-media-buy';
+    mediaContainer.querySelectorAll(`.${className}`).forEach((element) => element.remove());
+    if(!willSendPaidMedia()) {
+      return;
+    }
+
     mediaContainer.querySelectorAll('.popup-item-album, .popup-item-media:not(.grouped-item)').forEach((element) => {
-      const className = 'extended-media-buy';
-      element.querySelector(`.${className}`)?.remove();
-
-      if(!willSendPaidMedia()) {
-        return;
-      }
-
       const priceEl = document.createElement('span');
       priceEl.classList.add(className);
       priceEl.append(i18n('PaidMedia.Unlock', [paymentsWrapCurrencyAmount(stars, STARS_CURRENCY)]));
@@ -732,12 +876,9 @@ export default function showNewMediaPopup(
   const onScroll = () => {
     const {input} = messageInputField;
     scrollableCtx.onSizeChange();
-    // a caption that scrolls on its own draws the divider itself
     setCaptionScrolled(input.scrollTop > 0 && input.scrollHeight > 130);
   };
 
-  // the open actions menu is absolutely positioned against the item it belongs
-  // to, so it has to follow the item (or give up) while the media list scrolls
   const followActiveActionsMenu = (): void => {
     const actions = activeActionsMenu;
     if(!actions || !activeActionsMenuItemDiv) return;
@@ -749,13 +890,8 @@ export default function showNewMediaPopup(
     actions.style.top = bcr.bottom + 'px';
   };
 
-  async function applyMediaSpoiler(item: SendFileParams, noAnimation?: boolean) {
-    // * the choice, at once: a send pressed while its cover is still being drawn goes with it
-    item.spoiler = true;
-    const spoilerToggle: HTMLElement = item.itemDiv.querySelector('.spoiler-toggle');
-    if(spoilerToggle) spoilerToggle.dataset.disabled = 'true';
-
-    const middleware = item.middlewareHelper.get();
+  function getItemLayoutSize(item: SendFileParams) {
+    // Read the layout size without the transform. A reorder can still be animating from the previous size.
     const {width: widthStr, height: heightStr} = item.itemDiv.style;
 
     let width: number, height: number;
@@ -771,22 +907,33 @@ export default function showNewMediaPopup(
       height = parseInt(heightStr);
     }
 
+    return {width, height, key: `${Math.round(width)}x${Math.round(height)}`};
+  }
+
+  async function createMediaSpoiler(item: SendFileParams) {
+    const middleware = item.middlewareHelper.get();
+    const request = askForSpoiler(item);
+    const {width, height, key: size} = getItemLayoutSize(item);
+
+    const thumbnail = makeMediaSize(width, height).aspectFitted(makeMediaSize(40, 40));
+    // An album cell can aspect-fit to zero pixels on one axis. The thumbnail canvas needs at least one pixel on both.
     const {url} = await scaleMediaElement({
       media: item.itemDiv.firstElementChild as HTMLImageElement,
-      boxSize: makeMediaSize(40, 40),
-      mediaSize: makeMediaSize(width, height),
+      size: makeMediaSize(Math.max(1, thumbnail.width), Math.max(1, thumbnail.height)),
       toDataURL: true,
       quality: 0.2
     });
 
     const strippedBytes = getPreviewBytesFromURL(url);
+    // Publish the preview bytes before the cover finishes so Send can include them while the spoiler is still being drawn.
+    if(middleware() && spoilerRequests.get(item) === request) {
+      item.strippedBytes = strippedBytes;
+    }
     const photoSize: PhotoSize.photoStrippedSize = {
       _: 'photoStrippedSize',
       bytes: strippedBytes,
       type: 'i'
     };
-
-    item.strippedBytes = strippedBytes;
 
     const photo: Photo.photo = {
       _: 'photo',
@@ -809,21 +956,53 @@ export default function showNewMediaPopup(
       media: photo
     });
 
-    if(!middleware()) {
+    if(!middleware() || spoilerRequests.get(item) !== request) {
+      if(mediaSpoiler) destroyMediaSpoiler(mediaSpoiler);
       return;
     }
 
-    item.mediaSpoiler = mediaSpoiler;
+    return {mediaSpoiler, strippedBytes, size};
+  }
+
+  function askForSpoiler(item: SendFileParams) {
+    const request = (spoilerRequests.get(item) || 0) + 1;
+    spoilerRequests.set(item, request);
+    return request;
+  }
+
+  function setMediaSpoiler(item: SendFileParams, created: Awaited<ReturnType<typeof createMediaSpoiler>>) {
+    item.strippedBytes = created.strippedBytes;
+    item.mediaSpoiler = created.mediaSpoiler;
+    spoilerSizes.set(item, created.size);
+    item.itemDiv.append(created.mediaSpoiler);
+  }
+
+  async function applyMediaSpoiler(item: SendFileParams, noAnimation?: boolean) {
+    item.spoiler = true;
+    spoileredFiles.add(item.file);
+    const spoilerToggle: HTMLElement = item.itemDiv.querySelector('.spoiler-toggle');
+    if(spoilerToggle) spoilerToggle.dataset.disabled = 'true';
+
+    const middleware = item.middlewareHelper.get();
+    const created = await createMediaSpoiler(item);
+    if(!created) {
+      return;
+    }
+
+    const {mediaSpoiler} = created;
+    const isOn = () => middleware() && item.mediaSpoiler === mediaSpoiler;
     const animation = !noAnimation ?
       concealMediaSpoilerWithAnimation({
         mediaSpoiler,
-        canAnimate: middleware
+        canAnimate: isOn
       }) :
       undefined;
-    item.itemDiv.append(mediaSpoiler);
+    setMediaSpoiler(item, created);
+    fitMediaSpoiler(item);
+
     if(animation) {
       await animation;
-      if(!middleware()) return;
+      if(!isOn()) return;
     }
 
     if(spoilerToggle) {
@@ -832,8 +1011,82 @@ export default function showNewMediaPopup(
     }
   }
 
-  function removeMediaSpoiler(item: SendFileParams) {
+  function fitMediaSpoiler(item: SendFileParams) {
+    // A revealed spoiler still goes with the attachment. Resizing its preview must keep the cover off.
+    if(!item.mediaSpoiler || isMediaSpoilerRevealed(item.mediaSpoiler)) {
+      return;
+    }
+
+    const {width, height, key: size} = getItemLayoutSize(item);
+    if(!(width >= 1 && height >= 1)) {
+      return;
+    }
+
+    if(spoilerSizes.get(item) !== size && spoilerRedraws.get(item)?.size !== size) {
+      refreshMediaSpoiler(item);
+    }
+  }
+
+  function fitSeenMediaSpoilers() {
+    willAttach.sendFileDetails.forEach((params) => {
+      if(!params.mediaSpoiler || spoilerSizes.get(params) === getItemLayoutSize(params).key) {
+        return;
+      }
+
+      staleSpoilersObserver ??= createAppWindowIntersectionObserver((entries) => entries.forEach((entry) => {
+        if(!entry.isIntersecting) {
+          return;
+        }
+
+        staleSpoilersObserver.unobserve(entry.target);
+        const params = willAttach.sendFileDetails.find(({itemDiv}) => itemDiv === entry.target);
+        if(params) fitMediaSpoiler(params);
+      }), {root: scrollableEl});
+      staleSpoilersObserver.observe(params.itemDiv);
+    });
+  }
+
+  async function refreshMediaSpoiler(item: SendFileParams) {
+    const replaced = item.mediaSpoiler;
+    const redraw = {size: getItemLayoutSize(item).key};
+    spoilerRedraws.set(item, redraw);
+    let created: Awaited<ReturnType<typeof createMediaSpoiler>>;
+    try {
+      created = await createMediaSpoiler(item);
+    } finally {
+      if(spoilerRedraws.get(item) === redraw) {
+        spoilerRedraws.delete(item);
+      }
+    }
+
+    if(!created) {
+      return;
+    }
+
+    if(item.mediaSpoiler !== replaced || isMediaSpoilerRevealed(replaced) || created.size !== getItemLayoutSize(item).key) {
+      destroyMediaSpoiler(created.mediaSpoiler);
+      return;
+    }
+
+    const focused = replaced.contains(replaced.ownerDocument.activeElement);
+    setMediaSpoiler(item, created);
+    destroyMediaSpoiler(replaced);
+    if(focused) {
+      created.mediaSpoiler.focus({preventScroll: true});
+      if(revealedItem && replaced.contains(revealedItem)) {
+        revealedItem = created.mediaSpoiler;
+      }
+    }
+  }
+
+  function dropSpoilerChoice(item: SendFileParams) {
     item.spoiler = false;
+    spoileredFiles.delete(item.file);
+    askForSpoiler(item);
+  }
+
+  function removeMediaSpoiler(item: SendFileParams) {
+    dropSpoilerChoice(item);
     const spoilerToggle: HTMLElement = item.itemDiv.querySelector('.spoiler-toggle');
     if(spoilerToggle) spoilerToggle.dataset.disabled = 'true';
 
@@ -858,7 +1111,6 @@ export default function showNewMediaPopup(
   function partition(mimeTypes = MEDIA_MIME_TYPES_SUPPORTED) {
     const media: SendFileParams[] = [], files: SendFileParams[] = [], audio: SendFileParams[] = [];
     willAttach.sendFileDetails.forEach((d) => {
-      // * a convertible .mov counts as its converted form — an mp4 video
       if(notPhotoFiles.has(d.file)) {
         files.push(d);
       } else if(mimeTypes.has(getFileMimeType(d.file)) || (mimeTypes.has('video/mp4') && canConvertMov(d.file))) {
@@ -942,6 +1194,8 @@ export default function showNewMediaPopup(
         applyMediaSpoiler(item);
       } else if(!toggle && item.mediaSpoiler) {
         removeMediaSpoiler(item);
+      } else if(!toggle) {
+        dropSpoilerChoice(item);
       }
     });
   }
@@ -975,7 +1229,6 @@ export default function showNewMediaPopup(
     return wrapMediaEditorBlobInFile(params.file as File, result.blob, editResult.isVideo);
   }
 
-  // * a file's details as it goes: what the file is made into, and what the sender chose for it as Send found it
   function prepareFileForSending(params: SendFileParams, {spoiler, editResult}: ChosenAtSend) {
     return {
       ...params,
@@ -1039,6 +1292,7 @@ export default function showNewMediaPopup(
   // * one at a time: pressed again while one is on its way, Send would send its files once more. On its way from the
   // * press, so that nothing of the popup changes from then on, until the files it found have gone or it has stopped
   const send = wrapAsyncClickHandler(async(force = false) => {
+    cancelDrags();
     try {
       // * the press done with first, as it always was: on the timers of the window the popup is in (the tab's are held
       // * back while it is hidden under the client's Document PiP window)
@@ -1046,7 +1300,6 @@ export default function showNewMediaPopup(
       await performSend(force);
     } finally {
       chat.input.resetSendingFlags();
-      // * the popup a send leaves open shows what its caption asked for meanwhile (a bot's command)
       if(!context.destroyed) {
         applyEphemeralComposer();
       }
@@ -1092,16 +1345,12 @@ export default function showNewMediaPopup(
       toastNew({langPackKey: 'Ephemeral.SingleAttachment'});
     }
 
-    // * the files as Send found them, and how they go: what may be sent, the count of messages paid for and what goes
-    // * are told of them, whatever the popup holds once the waits below are over
     const batch: WillAttach = {...willAttach, sendFileDetails: willAttach.sendFileDetails.slice()};
-    // * and what the sender chose for each: a file's details stay the popup's, which a picture still being drawn fills
-    // * in, but a spoiler or an edit changed in them after Send does not go with it
+    // Freeze the user's choices at Send while keeping the original params so pending preview work can fill in its bytes.
     const chosen = new Map(batch.sendFileDetails.map((params): [SendFileParams, ChosenAtSend] => {
       return [params, {spoiler: !!params.spoiler, editResult: params.editResult}];
     }));
 
-    // * what the field it came from asks before a reply goes (Stealth Mode over a story)
     if(!isEditing() && !(await input.isSendingConfirmed())) {
       return;
     }
@@ -1120,7 +1369,6 @@ export default function showNewMediaPopup(
       ...chat.getMessageSendingParams(),
       onlyVisible: isEphemeral
     });
-    // * closed meanwhile: what it held goes nowhere
     if(context.destroyed) {
       return;
     }
@@ -1141,7 +1389,6 @@ export default function showNewMediaPopup(
           [() => !isMediaFile(params.file), 'GlobalAttachDocumentsRestricted', 'send_docs']
         ];
 
-        // * a file of its own among the media is a document to the rights too
         if(isMedia && !notPhotoFiles.has(params.file)) {
           a.unshift(
             [IMAGE_MIME_TYPES_SUPPORTED, 'GlobalAttachPhotoRestricted', 'send_photos'],
@@ -1185,7 +1432,7 @@ export default function showNewMediaPopup(
     }
 
     if(chat.type === ChatType.Scheduled && !isEditing() && !force) {
-      chat.input.scheduleSending(() => {
+      await scheduleSend(() => {
         send(true);
       }, chat.input.editMessage?.date ? makeDateFromTimestamp(chat.input.editMessage.date) : undefined);
 
@@ -1203,14 +1450,11 @@ export default function showNewMediaPopup(
       sendingParams.ephemeralReceiverId = undefined;
     }
 
-    // * counted from what the loop below is about to send, not from what the badge was last told:
-    // * every file is a message, and so is the caption when the files go out in several batches
     const messageCount = length + +(!!caption.trim() && messagesCount(batch) > 1);
     const preparedPaymentResult = !isEphemeral && !input.editMsgId ?
       await input.paidMessageInterceptor.prepareStarsForPayment(messageCount) :
       undefined;
     if(preparedPaymentResult === PAYMENT_REJECTED) return;
-    // * closed while it was prepared: nothing goes, nor stays held back for it
     if(context.destroyed) {
       input.paidMessageInterceptor.takeBackPayment(preparedPaymentResult, messageCount);
       return;
@@ -1225,7 +1469,6 @@ export default function showNewMediaPopup(
           text: caption,
           entities,
           effect
-          // clearDraft: true
         });
 
         caption = entities = effect = undefined;
@@ -1237,7 +1480,6 @@ export default function showNewMediaPopup(
         return {
           ...prepareFileForSending(params, chosen.get(params)),
           ...(isPaidMedia ? {spoiler: undefined} : {}),
-          // * a file of its own among the media
           ...(notPhotoFiles.has(params.file) ? {isMedia: false} : {})
         };
       });
@@ -1258,7 +1500,6 @@ export default function showNewMediaPopup(
           entities,
           effect,
           isMedia,
-          // clearDraft: true,
           ...w
         });
       } else {
@@ -1285,8 +1526,6 @@ export default function showNewMediaPopup(
     } else if(sendingParams.replyToMsgId || sendingParams.suggestedPost) {
       input.onHelperCancel();
     }
-    // input.replyToMsgId = chat.threadId;
-    // input.onMessageSent();
     wasDraft = undefined;
 
     context.hide();
@@ -1315,8 +1554,6 @@ export default function showNewMediaPopup(
     return scaledBlob && {url, blob: scaledBlob};
   }
 
-  // * the confirm button is locked while anything is still producing the file
-  // * to send — gif/mov conversions and media-editor renders share it
   function updateConfirmLock() {
     const pendingEdit = willAttach.sendFileDetails.some((params) => params.editResult?.getResult() instanceof Promise);
     btnConfirm.disabled = isMediaEditorOpen ||
@@ -1339,7 +1576,7 @@ export default function showNewMediaPopup(
     let conversion = fileConversions.get(file);
     if(!conversion) {
       const progress = createSignal(0);
-      const infoDeferred = deferredPromise<{width: number, height: number} | undefined>();
+      const infoDeferred = deferredPromise<MovVideoInfo | undefined>();
       const convertedPromise = getFileMimeType(file) === 'image/gif' ?
         openAnimationDeferred.then(() => gifToVideo(file, progress[1])) :
         movToVideo(file, progress[1], (info) => infoDeferred.resolve(info), openAnimationDeferred);
@@ -1362,7 +1599,7 @@ export default function showNewMediaPopup(
         }
       }).finally(() => {
         fileConversions.delete(file);
-        infoDeferred.resolve(undefined); // unblock a placeholder awaiting the info of a failed conversion
+        infoDeferred.resolve(undefined);
 
         if(!context.destroyed) {
           updateConfirmLock();
@@ -1380,6 +1617,9 @@ export default function showNewMediaPopup(
   async function convertGifMedia(params: SendFileParams) {
     const {itemDiv} = params;
     const file = params.file as File;
+    placeholders.add(params);
+    // Mark GIFs animated before conversion so the preview never groups them into an album they would leave once converted.
+    params.isAnimated = true;
 
     const img = new Image();
 
@@ -1392,16 +1632,16 @@ export default function showNewMediaPopup(
 
     const conversion = getMediaConversion(file);
     mountItemProgress(itemDiv, conversion.progress, conversion.promise);
+    appendPlaceholderMovesButton(params);
   }
 
   async function convertMovMedia(params: SendFileParams) {
     const {itemDiv} = params;
     const file = params.file as File;
+    placeholders.add(params);
 
     const conversion = getMediaConversion(file);
 
-    // * purely cosmetic — the browser may not be able to play the original
-    // * .mov, in which case the placeholder stays blank under the progress
     const video = createVideo({middleware: params.middlewareHelper.get()});
     video.src = params.objectURL = params.objectURLs.create(file);
     video.autoplay = true;
@@ -1415,8 +1655,16 @@ export default function showNewMediaPopup(
     const info = await conversion.info;
     params.width = info?.width || 320;
     params.height = info?.height || 240;
+    if(info && !info.hasAudio && 'webkitAudioDecodedByteCount' in HTMLMediaElement.prototype) {
+      params.isAnimated = canVideoBeAnimated({
+        noSound: true,
+        size: file.size,
+        isEditingMediaFromAlbum: isEditingMediaFromAlbum()
+      });
+    }
 
     mountItemProgress(itemDiv, conversion.progress, conversion.promise);
+    appendPlaceholderMovesButton(params);
   }
 
   async function attachMedia(params: SendFileParams): Promise<void> {
@@ -1448,8 +1696,6 @@ export default function showNewMediaPopup(
         }
       }
     } else if(canConvertMov(file)) {
-      // * .mov files get the same treatment: remuxed/transcoded to mp4 right away,
-      // * so they go out as streamable videos every client can play
       const converted = convertedFiles.get(file);
       if(converted) {
         file = converted.file;
@@ -1498,6 +1744,7 @@ export default function showNewMediaPopup(
           }
         }
       } else {
+        placeholders.add(params);
         await putEditedImage(editResult.preview);
 
         mountItemProgress(itemDiv, editResult.creationProgress, result);
@@ -1617,8 +1864,7 @@ export default function showNewMediaPopup(
       addGifLabel();
       addVideoTime();
     } else {
-      // * a photo is one still picture: an animated one would go out as its first frame, so it goes as a file - but for
-      // * one put in place of a picture of an album, which holds pictures only, where it stays one, of its first frame
+      // Animated images go as files to preserve playback. An album photo replacement takes the first frame to stay a photo.
       if(!isEditingMediaFromAlbum()) {
         const animationCheck = isAnimatedWebp(file);
         pendingAnimationChecks.add(animationCheck);
@@ -1669,7 +1915,13 @@ export default function showNewMediaPopup(
     }
     {
       const createActions = async(forMenu = false) => {
-        if(activeActionsMenuItemDiv === itemDiv || !canShowActions || context.destroyed || send.isPending()) return;
+        if(
+          activeActionsMenuItemDiv === itemDiv ||
+          context.destroyed ||
+          send.isPending() ||
+          (!canShowActions && (!forMenu || !willAttach.sendFileDetails.includes(params))) ||
+          (!forMenu && (itemMoves.size || mediaContainer.classList.contains('is-reordering')))
+        ) return;
         const bcr = itemDiv.getBoundingClientRect();
         if(!forMenu && !canShowActionsForBcr(bcr)) return;
 
@@ -1685,10 +1937,9 @@ export default function showNewMediaPopup(
         const canEditVideo = await supportsVideoEncoding() && file.size <= MAX_EDITABLE_VIDEO_SIZE;
         if(activeActionsMenu !== actions || context.destroyed) return;
 
-        // real buttons only with the a11y layer, the icons they were before without it
         let equalizeIcon: HTMLElement;
         if(!willAttach.stars && getFileMimeType(file) !== 'image/gif' && (!isVideo || canEditVideo)) {
-          import('../mediaEditor'); // prefetch
+          import('../mediaEditor');
 
           equalizeIcon = Modes.a11y ?
             ButtonElement(itemCls, {icon: 'equalizer', ariaLabel: 'Edit', noRipple: true}) :
@@ -1702,7 +1953,6 @@ export default function showNewMediaPopup(
             btnConfirm.disabled = true;
 
             const {openMediaEditorFromMedia} = await import('../mediaEditor');
-            // * the popup can be gone by the time the editor loads (closed, the account switched)
             if(context.destroyed) return;
 
             isMediaEditorOpen = true;
@@ -1716,9 +1966,6 @@ export default function showNewMediaPopup(
               mediaSrc,
               getMediaBlob: async() => file,
               managers: context.managers,
-              // Compressed-photo output: JPEG, and only drop quality for a heavy
-              // source (same policy/threshold as the direct send) — a small edit
-              // stays near-lossless. (Ignored for the video path.)
               imageType: 'image/jpeg',
               imageQuality: file.size > PHOTO_HEAVY_BYTES ? PHOTO_COMPRESSED_QUALITY : undefined,
               onEditFinish: (result) => {
@@ -1748,7 +1995,7 @@ export default function showNewMediaPopup(
           if(params.mediaSpoiler) spoilerToggle.dataset.toggled = 'true';
           spoilerToggle.append(Icon('mediaspoiler', 'spoiler-on'), Icon('mediaspoileroff', 'spoiler-off'));
           spoilerToggle.addEventListener('click', () => {
-            if(spoilerToggle.dataset.disabled) return; // Prevent double clicks
+            if(spoilerToggle.dataset.disabled) return;
             spoilerToggle.dataset.toggled = spoilerToggle.dataset.toggled === 'true' ? 'false' : 'true'
             spoilerToggle.setAttribute('aria-pressed', spoilerToggle.dataset.toggled);
             !params.mediaSpoiler ? applyMediaSpoiler(params) : removeMediaSpoiler(params);
@@ -1782,7 +2029,8 @@ export default function showNewMediaPopup(
         actions.style.top = bcr.bottom + 'px';
 
         getOverlayRoot().append(actions);
-        await doubleRaf();
+        await afterTwoFrames();
+        if(activeActionsMenu !== actions) return;
         actions.style.opacity = '1';
 
         const listener = (e: MouseEvent) => {
@@ -1809,22 +2057,13 @@ export default function showNewMediaPopup(
         return actionsPromise ??= createActions(forMenu === true).finally(() => actionsPromise = undefined);
       };
 
-      // The hover toolbar is also available through the shared menu, so keyboard
-      // users get the same actions and focus handling as every other popup menu.
       if(Modes.a11y) {
-        const moreButton = ButtonElement('btn-icon popup-item-media-more', {icon: 'more', ariaLabel: 'AccDescr.MediaActions', noRipple: true});
-        moreButton.disabled = !canShowActions;
         const menuButtons: (ButtonMenuItemOptionsVerifiable & {checked?: boolean})[] = [];
-        createContextMenu({
-          listenTo: moreButton,
-          listenForClick: true,
-          middleware: params.middlewareHelper.get(),
-          buttons: [],
-          position: (_, menu) => positionMenuTrigger(moreButton, menu, 'top-right'),
-          filterButtons: async() => {
+        const moreButton = createItemMenuButton(params, 'popup-item-media-more', 'AccDescr.MediaActions', 'top-end', {
+          getButtons: async() => {
             await showActions(true);
             const actions = activeActionsMenu;
-            if(!actions || activeActionsMenuItemDiv !== itemDiv) return [];
+            if(!actions || activeActionsMenuItemDiv !== itemDiv) return null;
             actions.inert = true;
             actions.style.opacity = '0';
             menuButtons.splice(0, menuButtons.length, ...(Array.from(actions.children) as HTMLButtonElement[]).map((element) => ({
@@ -1843,6 +2082,7 @@ export default function showNewMediaPopup(
           },
           onClose: () => { hideActiveActionsMenu(); }
         });
+        moreButton.disabled = !canShowActions;
         itemDiv.append(moreButton);
       }
 
@@ -1870,6 +2110,7 @@ export default function showNewMediaPopup(
     if(!el) return;
     el.style.opacity = '0';
     el.style.pointerEvents = 'none';
+    el.inert = true;
     await delay(200);
     el?.remove();
   }
@@ -1899,8 +2140,6 @@ export default function showNewMediaPopup(
     return result;
   }
 
-  // * an image that is no photo - the server takes none of its sides, or it is animated - is shown and sent as a file
-  // * from now on, as if picked so
   function attachNotPhoto(params: SendFileParams): Promise<void> {
     notPhotoFiles.add(params.file);
     // * the priced media must not go out free: the price comes off at once, as for an unpayable file added - not when
@@ -1946,7 +2185,6 @@ export default function showNewMediaPopup(
       const tagsPromise = readAudioTags(file);
       let duration: number;
       try {
-        // * get audio duration
         const audio = new Audio();
         audio.src = params.objectURL;
         audio.muted = true;
@@ -2040,6 +2278,43 @@ export default function showNewMediaPopup(
         ref: (ref) => itemDiv.append(ref)
       });
     });
+
+    if(Modes.a11y) {
+      const moreButton = createItemMenuButton(params, 'popup-item-document-more', 'Popup.Attach.FileActions', 'bottom-end');
+      const deleteButton = itemDiv.querySelector('.popup-item-document-delete');
+      if(deleteButton) deleteButton.before(moreButton);
+      else itemDiv.append(moreButton);
+    }
+  }
+
+  function getRenderKey({file, editResult}: SendFileParams) {
+    return {
+      editResult,
+      state: [
+        shouldCompress(file),
+        notPhotoFiles.has(file),
+        convertedFiles.has(file as File),
+        failedConversions.has(file as File),
+        fileConversions.has(file as File),
+        editResult?.getResult() instanceof Promise
+      ].join()
+    };
+  }
+
+  function isDrawnAsIs(params: SendFileParams) {
+    const drawn = renderKeys.get(params);
+    if(!drawn || pendingEditResults.has(params.file as File)) {
+      return false;
+    }
+
+    // * one drawn as a stand-in for a conversion or an edit under way is that only while it is: the key, read once it
+    // * was drawn, can be of a conversion that failed meanwhile
+    if(placeholders.has(params) && !fileConversions.has(params.file as File) && !(params.editResult?.getResult() instanceof Promise)) {
+      return false;
+    }
+
+    const now = getRenderKey(params);
+    return drawn.editResult === now.editResult && drawn.state === now.state;
   }
 
   const attachFile = (file: File | MyDocument, oldParams?: Partial<SendFileParams>) => {
@@ -2047,6 +2322,7 @@ export default function showNewMediaPopup(
 
     const itemDiv = document.createElement('div');
     itemDiv.classList.add('popup-item');
+    itemFiles.set(itemDiv, file as File);
 
     const params: SendFileParams = {
       file,
@@ -2067,7 +2343,9 @@ export default function showNewMediaPopup(
       attachGifDocument(params) :
       (shouldCompressFile ? attachMedia(params) : attachDocument(params));
     willAttach.sendFileDetails.push(params);
-    return promise.catch((err) => {
+    return promise.then(() => {
+      renderKeys.set(params, getRenderKey(params));
+    }, (err) => {
       itemDiv.style.backgroundColor = '#000';
       console.error('error rendering file', err);
     }).finally(() => {
@@ -2119,7 +2397,7 @@ export default function showNewMediaPopup(
   }
 
   function onRender() {
-    if(rendered) { // only the first render opens the popup
+    if(rendered) {
       return;
     }
 
@@ -2129,16 +2407,16 @@ export default function showNewMediaPopup(
     animationIntersector.setOnlyOnePlayableGroup(animationGroup);
     closeCallbacks.push(() => {
       animationIntersector.setOnlyOnePlayableGroup();
-
-      if(!ignoreInputValue && wasDraft) {
-        chat.input.setDraft(wasDraft, false, true);
-      }
     });
     setShow(true);
 
     const resolveOpenAnimation = () => openAnimationDeferred.resolve();
+    if(!liteMode.isAvailable('animations')) {
+      resolveOpenAnimation();
+    }
+
     listenerSetter.add(context.element)('transitionend', resolveOpenAnimation, {once: true});
-    pause(400).then(resolveOpenAnimation); // reduced motion has no transition to end
+    pause(400).then(resolveOpenAnimation);
   }
 
   function appendMediaToContainer(params: SendFileParams) {
@@ -2155,6 +2433,7 @@ export default function showNewMediaPopup(
 
     if(!currentFileSection) {
       const items = document.createElement('div');
+      const middleware = layoutMiddlewareHelper.get();
       createRoot((dispose) => {
         Section({
           class: 'popup-send-photo-documents',
@@ -2164,13 +2443,30 @@ export default function showNewMediaPopup(
           children: [items]
         });
 
-        context.middlewareHelper.onDestroy(dispose);
+        middleware.onDestroy(dispose);
       });
       mediaContainer.append(currentFileSection);
       currentFileSection = items;
+
+      fileSectionLists.push(items);
     }
 
     currentFileSection.append(params.itemDiv);
+  }
+
+  function createFilesSortable(items: HTMLElement) {
+    return createItemsSortable({
+      list: items,
+      middleware: layoutMiddlewareHelper.get(),
+      onDrop: ({items, from, to}) => reorderFiles(items, from, to),
+      onSort: (idx, newIdx, {element}) => {
+        if(items.isConnected && element.parentElement === items) {
+          moveFileRow(element, items, newIdx, idx);
+        } else if(!isRendering()) {
+          relayoutItems({animate: false});
+        }
+      }
+    });
   }
 
   function hasGif(batch = willAttach) {
@@ -2186,7 +2482,6 @@ export default function showNewMediaPopup(
   function iterate(cb: (sendFileDetails: SendFileParams[]) => void, batch = willAttach) {
     const {sendFileDetails, type} = batch;
 
-    // * paid GIFs go out as plain videos, so they don't break the single paid album
     if(!batch.group || (hasGif(batch) && !willSendPaidMedia(batch))) {
       sendFileDetails.forEach((p) => cb([p]));
       return;
@@ -2236,13 +2531,29 @@ export default function showNewMediaPopup(
     return approximateCenterY >= scrollableBcr.top && approximateCenterY <= scrollableBcr.bottom;
   }
 
+  function afterTwoFrames() {
+    return doubleNodeFrame(() => mediaContainer);
+  }
+
   function afterRender() {
-    setTimeout(() => {
+    // * by the timer of the window the popup is in: the tab under a Document PiP one can have its timers held back
+    nodeWindowTimeout(() => mediaContainer, () => {
       canShowActions = true;
       willAttach.sendFileDetails.forEach(({itemDiv}) => {
         const button = itemDiv.querySelector<HTMLButtonElement>('.popup-item-media-more');
         if(button) button.disabled = false;
       });
+
+      const file = refocusedFile;
+      refocusedFile = undefined;
+      const params = file && !context.destroyed ? willAttach.sendFileDetails.find((params) => params.file === file) : undefined;
+      const button = params && getItemFocusTarget(params.itemDiv);
+      const {activeElement, body} = mediaContainer.ownerDocument;
+      // The popup can give focus to its first control after losing an item. That fallback still allows restoring focus to the replacement.
+      if(button && (!activeElement || activeElement === body || activeElement === getFocusableElements(context.element)[0])) {
+        button.focus({preventScroll: true});
+        revealInScroll(button);
+      }
     }, 200);
 
     willAttach.sendFileDetails.forEach((params) => {
@@ -2309,12 +2620,11 @@ export default function showNewMediaPopup(
   }
 
   function addFiles(newFiles: File[]) {
-    // * none while a send is on its way: it goes without them, and closes the popup with them in it once it has
-    if(send.isPending()) {
+    if(context.destroyed || send.isPending()) {
       return;
     }
 
-    newFiles = dropEmptyFiles(newFiles.map(normalizeFileMimeType));
+    newFiles = filterUnique(dropEmptyFiles(newFiles.map(normalizeFileMimeType)));
     if(richMessageInsert?.visualOnly) newFiles = newFiles.filter(isVisualRichMessageFile);
 
     if(!canHaveMultipleFiles() && files.length) {
@@ -2340,8 +2650,6 @@ export default function showNewMediaPopup(
 
       if(willAttach.stars) {
         if(hasUnpayableMedia()) {
-          // * an unpayable GIF/mov was added — drop the price visibly instead of
-          // * silently posting the priced media for free at send time
           setPaidMedia(undefined);
         } else if(files.length > 10) {
           changeSpoilers(false);
@@ -2356,7 +2664,6 @@ export default function showNewMediaPopup(
     starsState.set({starsAmount});
   }
 
-  /** What the attachment is, and how many of it — the two things a title has to say. */
   function getTitleSubject(): [MediaTitleKind, number] {
     if(gifDocument) {
       return ['gif', 1];
@@ -2370,7 +2677,7 @@ export default function showNewMediaPopup(
     files.forEach((file) => {
       const mimeType = getFileMimeType(file);
       if(notPhotoFiles.has(file)) ++foundFiles;
-      else if(mimeType === 'image/gif') ++foundVideos; // gifs are sent converted to videos
+      else if(mimeType === 'image/gif') ++foundVideos;
       else if(mimeType.startsWith('image/')) ++foundPhotos;
       else if(mimeType.startsWith('video/')) ++foundVideos;
       else ++foundFiles;
@@ -2389,8 +2696,6 @@ export default function showNewMediaPopup(
     const [kind, count] = getTitleSubject();
 
     if(isEditing()) {
-      // nothing is being sent here — the one attachment takes the place of the
-      // message's current media, so the title names that instead of a count
       setTitleContent(i18n(REPLACE_TITLE_KEYS[kind]));
       return;
     }
@@ -2398,7 +2703,526 @@ export default function showNewMediaPopup(
     setTitleContent(i18n(SEND_TITLE_KEYS[kind], [count]));
   }
 
+  function layoutItems() {
+    mediaSortable?.cancel();
+
+    layoutMiddlewareHelper?.destroy();
+    layoutMiddlewareHelper = context.middlewareHelper.get().create();
+    filesSortables = [];
+    fileSectionLists.forEach((section) => fileGlides.get(section)?.finish());
+    fileSectionLists = [];
+    itemMoves.forEach((animation) => animation.cancel());
+    itemMoves.clear();
+    mediaContainer.classList.remove('is-moving-items');
+
+    sortSendFileDetails();
+    const filesRuns: HTMLElement[][] = [];
+    let filesRun: HTMLElement[];
+    willAttach.sendFileDetails.forEach(({itemDiv, file}) => {
+      // * Its size is the new layout's to give, as to an item put in for the first time: a cell the album's layout
+      // * gives no valid width (the browser drops a negative one) is not left at the width of its old place
+      itemDiv.classList.remove('album-item', 'grouped-item', 'popup-item-stacked', 'is-dragging');
+      itemDiv.style.top = itemDiv.style.insetInlineStart = itemDiv.style.transform = '';
+      itemDiv.style.width = itemDiv.style.height = '';
+      resetAlbumItemCorners(itemDiv);
+
+      if(shouldCompress(file)) {
+        filesRun = undefined;
+      } else {
+        if(!filesRun) filesRuns.push(filesRun = []);
+        filesRun.push(itemDiv);
+      }
+    });
+
+    filesRuns.forEach((run) => run.forEach((itemDiv) => {
+      const moreButton = itemDiv.querySelector<HTMLElement>('.popup-item-document-more');
+      if(moreButton) {
+        moreButton.hidden = !hasOrder() || run.length < 2;
+        itemDiv.classList.toggle('has-more-button', !moreButton.hidden);
+      }
+    }));
+
+    mediaContainer.replaceChildren();
+    const mediaItems = willAttach.sendFileDetails.filter(({file}) => shouldCompress(file)).length;
+    const isMediaSortable = hasOrder() && mediaItems > 1;
+    mediaContainer.classList.toggle('is-sortable', isMediaSortable);
+    if(Modes.a11y) willAttach.sendFileDetails.forEach(({itemDiv}) => {
+      const movesButton = itemDiv.querySelector<HTMLElement>('.popup-item-media-moves');
+      if(movesButton) movesButton.hidden = !isMediaSortable;
+    });
+    currentFileSection = undefined;
+    const filesLength = gifDocument ? 1 : files.length;
+    starsState.set({attachedFiles: filesLength, isSplit: messagesCount() > 1});
+
+    if(!filesLength) {
+      return;
+    }
+
+    setTitle();
+
+    iterate((sendFileDetails) => {
+      if(shouldCompress(sendFileDetails[0].file) && sendFileDetails.length > 1) {
+        currentFileSection = undefined;
+        const albumContainer = document.createElement('div');
+        albumContainer.classList.add('popup-item-album', 'popup-item');
+        albumContainer.append(...sendFileDetails.map((s) => s.itemDiv));
+
+        albumContainer.style.setProperty('--album-spacing', ALBUM_SPACING + 'px');
+        prepareAlbum({
+          container: albumContainer,
+          items: sendFileDetails.map((o) => ({w: o.width, h: o.height})),
+          maxWidth: MAX_WIDTH,
+          minWidth: 100,
+          spacing: ALBUM_SPACING
+        });
+
+        mediaContainer.append(albumContainer);
+      } else {
+        sendFileDetails.forEach((params) => {
+          appendMediaToContainer(params);
+        });
+      }
+    });
+
+    const topLevelItems = mediaContainer.children;
+    for(let i = 1; i < topLevelItems.length; ++i) {
+      const prev = topLevelItems[i - 1];
+      const curr = topLevelItems[i];
+      if(prev.classList.contains('popup-item') && curr.classList.contains('popup-item')) {
+        curr.classList.add('popup-item-stacked');
+      }
+    }
+
+    setUnlockPlaceholders();
+    describeItemPositions();
+    filesSortables = fileSectionLists.filter((items) => items.childElementCount > 1).map(createFilesSortable);
+    setMovesUnavailable(isRendering());
+  }
+
+  function isRendering() {
+    return laidOutRender !== lastRender;
+  }
+
+  function hasOrder() {
+    return canHaveMultipleFiles() && files.length > 1;
+  }
+
+  function cancelDrags() {
+    return Promise.all([mediaSortable, ...filesSortables].map((sortable) => sortable?.cancel()));
+  }
+
+  async function scheduleSend(...args: Parameters<typeof chat.input.scheduleSending>) {
+    // Hold the order before the scheduler checks whether Send When Online is available. The picker may open after that lookup.
+    ++sendsUnderWay;
+    cancelDrags();
+    try {
+      await chat.input.scheduleSending(...args);
+    } finally {
+      --sendsUnderWay;
+    }
+  }
+
+  function canReorder() {
+    return hasOrder() &&
+      !isRendering() &&
+      !send.isPending() &&
+      !sendsUnderWay &&
+      !isMediaEditorOpen &&
+      !context.destroyed;
+  }
+
+  function canDragItems() {
+    return openAnimationDeferred.isFulfilled &&
+      !itemMoves.size &&
+      !fileSectionLists.some((section) => fileGlides.get(section)?.isGliding()) &&
+      !isSorting() &&
+      canReorder();
+  }
+
+  function isSorting() {
+    for(const list of sortingLists) {
+      if(!list.classList.contains('is-reordering')) {
+        sortingLists.delete(list);
+      }
+    }
+
+    return sortingLists.size > 0;
+  }
+
+  function createItemsSortable(options: Pick<ConstructorParameters<typeof Sortable>[0],
+    'list' | 'middleware' | 'axis' | 'itemSelector' | 'onPickUp' | 'onDrop' | 'onSort'>) {
+    return new Sortable({
+      scrollable: {container: scrollableEl},
+      threshold: PRESSABLE_DRAG_THRESHOLD,
+      moveInDom: false,
+      enabled: canDragItems,
+      staticRun: true,
+      edgeScrollOnMove: true,
+      ignoreSelector: '.audio-waveform, .progress-line',
+      ...options,
+      onPickUp: (element) => {
+        isSorting();
+        sortingLists.add(options.list);
+        options.onPickUp?.(element);
+      },
+      onEnd: () => {
+        sortingLists.delete(options.list);
+      }
+    });
+  }
+
+  function moveItem(items: HTMLElement[], from: number, to: number, options: Parameters<typeof relayoutItems>[0] = {}) {
+    const element = items[from];
+    if(!reorderFiles(items, from, to) || isRendering()) {
+      return;
+    }
+
+    const section = element.parentElement;
+    if(!element.matches(MEDIA_ITEM_SELECTOR) && section && items.every((item) => item.parentElement === section)) {
+      let glide = fileGlides.get(section);
+      if(!glide) fileGlides.set(section, glide = createListGlide(section, {getViewport: () => scrollableEl}));
+      glide.mutate(() => moveFileRow(element, section, to, from));
+      if(options.reveal) revealInScroll(options.reveal);
+      return;
+    }
+
+    relayoutItems(options);
+  }
+
+  function moveFileRow(element: HTMLElement, section: HTMLElement, to: number, from: number) {
+    const {activeElement} = element.ownerDocument;
+    const focused = Modes.a11y && element.contains(activeElement) ? activeElement as HTMLElement : undefined;
+    positionElementByIndex(element, section, to, from);
+    describeItemPositions();
+    focused?.focus({preventScroll: true});
+  }
+
+  function reorderFiles(items: HTMLElement[], from: number, to: number) {
+    const runFiles = items.map((itemDiv) => itemFiles.get(itemDiv));
+    const indexes = from !== to && reorderIndexes(files.map((file, index) => ({id: file, index})), runFiles);
+    if(!indexes) {
+      return false;
+    }
+
+    moveArrayItem(runFiles, from, to);
+    indexes.forEach((fileIndex, idx) => {
+      files[fileIndex] = runFiles[idx];
+    });
+
+    sortSendFileDetails();
+    return true;
+  }
+
+  function sortSendFileDetails() {
+    const {sendFileDetails} = willAttach;
+    sendFileDetails.splice(0, sendFileDetails.length, ...putInOrder(sendFileDetails, files, (params) => params.file as File));
+  }
+
+  function relayoutItems({dropped, animate = true, reveal}: {
+    dropped?: {element: HTMLElement, rect: DOMRect},
+    animate?: boolean,
+    reveal?: HTMLElement
+  }) {
+    if(context.destroyed) {
+      return;
+    }
+
+    hideActiveActionsMenu();
+    animate &&= liteMode.isAvailable('motion');
+
+    const before = new Map<HTMLElement, {rect: DOMRect, corners: number[][]}>();
+    if(animate) willAttach.sendFileDetails.forEach(({itemDiv}) => {
+      before.set(itemDiv, {
+        rect: itemDiv === dropped?.element ? dropped.rect : itemDiv.getBoundingClientRect(),
+        corners: getCornerRadii(itemDiv)
+      });
+    });
+    const heightBefore = animate ? mediaContainer.getBoundingClientRect().height : 0;
+
+    const focused = layoutItemsKeepingFocus();
+
+    // * the albums' new layout can be of another height: the media go to it with the items rather than at once, or
+    // * the popup, which stands in the middle of the window, would jump by half of the difference. Its first step
+    // * holds at once, so the places the items are measured at below are in the popup as it stands
+    const heightAfter = animate ? mediaContainer.getBoundingClientRect().height : heightBefore;
+    if(Math.abs(heightAfter - heightBefore) >= 1) {
+      addItemMove(mediaContainer.animate([
+        {height: heightBefore + 'px'},
+        {height: heightAfter + 'px'}
+      ], ITEM_MOVE_TIMING));
+    }
+
+    revealedItem = reveal && focused && reveal.contains(focused) ? focused : reveal;
+    if(revealedItem) {
+      revealInScroll(revealedItem);
+    }
+
+    onScroll();
+
+    if(!animate) {
+      fitSeenMediaSpoilers();
+      mediaContainer.classList.remove('is-moving-items');
+      revealedItem = undefined;
+      return;
+    }
+
+    const moves: {itemDiv: HTMLElement, from: DOMRect, to: DOMRect, fromCorners: number[][], toCorners: number[][]}[] = [];
+    const viewport = scrollableEl.getBoundingClientRect();
+    willAttach.sendFileDetails.forEach((params) => {
+      const {itemDiv} = params;
+      const was = before.get(itemDiv);
+      const from = was?.rect;
+      const to = itemDiv.getBoundingClientRect();
+      if(to.bottom > viewport.top && to.top < viewport.bottom) {
+        fitMediaSpoiler(params);
+      }
+
+      if(!from || !to.width || !to.height) {
+        return;
+      }
+
+      const moved = Math.abs(from.width - to.width) >= 1 || Math.abs(from.height - to.height) >= 1 ||
+        Math.abs(from.left - to.left) >= 1 || Math.abs(from.top - to.top) >= 1;
+      const seen = Math.max(from.bottom, to.bottom) > viewport.top && Math.min(from.top, to.top) < viewport.bottom;
+      if(moved && seen) {
+        moves.push({itemDiv, from, to, fromCorners: was.corners, toCorners: getCornerRadii(itemDiv)});
+      }
+    });
+
+    const cornersAt = (corners: number[][], scaleX: number, scaleY: number) => Object.fromEntries(CORNERS.map((corner, idx) => {
+      return [corner, `${corners[idx][0] / scaleX}px ${corners[idx][1] / scaleY}px`];
+    }));
+
+    moves.forEach(({itemDiv, from, to, fromCorners, toCorners}) => {
+      const isDropped = itemDiv === dropped?.element;
+      if(isDropped) {
+        itemDiv.classList.add('is-dropping');
+      }
+
+      const scaleX = from.width / to.width, scaleY = from.height / to.height;
+      const transform = `translate(${from.left - to.left}px, ${from.top - to.top}px) scale(${scaleX}, ${scaleY})`;
+      addItemMove(itemDiv.animate([
+        {transformOrigin: '0 0', transform},
+        {transformOrigin: '0 0', transform: 'none'}
+      ], ITEM_MOVE_TIMING), isDropped ? () => itemDiv.classList.remove('is-dropping') : undefined);
+      // * the corners in an effect of their own, which is drawn on every frame: only an item with rounded ones has it,
+      // * and the move of the others is the compositor's alone
+      if([...fromCorners, ...toCorners].some(([x, y]) => x || y)) {
+        addItemMove(itemDiv.animate([cornersAt(fromCorners, scaleX, scaleY), cornersAt(toCorners, 1, 1)], ITEM_MOVE_TIMING));
+      }
+    });
+
+    if(!itemMoves.size) {
+      revealedItem = undefined;
+    }
+  }
+
+  function getCornerRadii(element: HTMLElement) {
+    const style = getComputedStyle(element);
+    const {a: scaleX, d: scaleY} = style.transform === 'none' ? {a: 1, d: 1} : new DOMMatrixReadOnly(style.transform);
+    return CORNERS.map((corner) => {
+      const [x, y = x] = style[corner].split(' ').map((value) => parseFloat(value) || 0);
+      return [x * scaleX, y * scaleY];
+    });
+  }
+
+  function addItemMove(animation: Animation, onEnd?: () => void) {
+    itemMoves.add(animation);
+    mediaContainer.classList.add('is-moving-items');
+    animation.finished.catch(noop).then(() => {
+      const tracked = itemMoves.delete(animation);
+      onEnd?.();
+      if(tracked && !itemMoves.size && !context.destroyed) {
+        fitSeenMediaSpoilers();
+        const revealed = revealedItem;
+        revealedItem = undefined;
+        if(revealed?.isConnected && revealed.contains(revealed.ownerDocument.activeElement)) {
+          revealInScroll(revealed);
+        }
+
+        mediaContainer.classList.remove('is-moving-items');
+        onScroll();
+      }
+    });
+  }
+
+  function onReorderKeyDown(e: KeyboardEvent) {
+    // * not under a drag: its drop would put back the order it began with
+    if(!canReorder() || isSorting()) {
+      return;
+    }
+
+    reorderByKey(e, {
+      previous: ['ArrowUp'],
+      next: ['ArrowDown'],
+      getRun: (target) => {
+        const item = target.closest<HTMLElement>(`${MEDIA_ITEM_SELECTOR}, .popup-item-document`);
+        return item && mediaContainer.contains(item) ? {item, items: getItemRun(item)} : undefined;
+      },
+      move: (items, from, to) => {
+        const item = items[from];
+        moveItem(items, from, to, {reveal: item});
+        announceMove(item);
+      }
+    });
+  }
+
+  function announceMove(item: HTMLElement) {
+    const items = getItemRun(item);
+    if(moveStatus && item.isConnected) {
+      moveStatus.textContent = I18n.format('Popup.Attach.Moved', true, [items.indexOf(item) + 1, items.length]);
+    }
+  }
+
+  function describeItemPositions() {
+    if(!Modes.a11y) {
+      return;
+    }
+
+    const describe = (items: HTMLElement[]) => items.forEach((itemDiv, idx) => {
+      const trigger = itemDiv.querySelector<HTMLElement>('.popup-item-media-more, .popup-item-document-more');
+      if(!trigger) {
+        return;
+      }
+
+      let description = itemDiv.querySelector<HTMLElement>(':scope > .popup-item-position');
+      if(!description) {
+        description = document.createElement('span');
+        description.classList.add('sr-only', 'popup-item-position');
+        // Hide the position text from screen-reader browsing. The actions button still reads it through aria-describedby.
+        description.setAttribute('aria-hidden', 'true');
+        description.id = createUniqueId();
+        itemDiv.append(description);
+        trigger.setAttribute('aria-describedby', description.id);
+      }
+
+      const name = document.createElement('span');
+      name.dir = 'auto';
+      name.textContent = itemFiles.get(itemDiv)?.name || '';
+      description.replaceChildren(i18n('Popup.Attach.ItemPosition', [name, idx + 1, items.length]));
+    });
+
+    describe(Array.from(mediaContainer.querySelectorAll<HTMLElement>(MEDIA_ITEM_SELECTOR)));
+    new Set(Array.from(mediaContainer.querySelectorAll<HTMLElement>('.popup-item-document'), (item) => item.parentElement))
+    .forEach((list) => describe(Array.from(list.children) as HTMLElement[]));
+  }
+
+  function positionItemMenu(button: HTMLElement, menu: HTMLElement, direction: FloatingMenuDirection) {
+    itemMoves.forEach((animation) => animation.finish());
+    cancelDrags();
+    revealInScroll(button);
+    let rect = button.getBoundingClientRect();
+    const transform = getComputedStyle(button.closest('.popup-item')).transform;
+    if(transform && transform !== 'none') {
+      const matrix = new DOMMatrixReadOnly(transform);
+      rect = new DOMRect(rect.x - matrix.m41, rect.y - matrix.m42, rect.width, rect.height);
+    }
+
+    fitFloatingMenuToWindow(menu);
+    positionFloatingMenu(rect, menu, direction, [0, 4]);
+  }
+
+  function layoutItemsKeepingFocus() {
+    const {activeElement} = mediaContainer.ownerDocument;
+    let focused = Modes.a11y && mediaContainer.contains(activeElement) ? activeElement as HTMLElement : undefined;
+    layoutItems();
+    if(focused?.isConnected) {
+      if(focused.hidden) {
+        focused = getItemFocusTarget(focused.closest<HTMLElement>('.popup-item')) || messageInputField?.input || focused;
+      }
+
+      focused.focus({preventScroll: true});
+    }
+
+    return focused;
+  }
+
+  function getItemFocusTarget(itemDiv: HTMLElement) {
+    return Array.from(itemDiv.querySelectorAll<HTMLElement>(
+      '.popup-item-media-more, .popup-item-document-more, .popup-item-document-delete'
+    )).find((element) => !element.hidden);
+  }
+
+  function setMovesUnavailable(unavailable: boolean) {
+    if(Modes.a11y) mediaContainer.querySelectorAll('.popup-item-document-more, .popup-item-media-moves').forEach((button) => setAriaDisabled(button, unavailable));
+  }
+
+  function createItemMenuButton(
+    params: SendFileParams,
+    className: string,
+    ariaLabel: LangPackKey,
+    direction: FloatingMenuDirection,
+    options: Pick<Parameters<typeof createContextMenu>[0], 'onOpenAfter' | 'onClose'> & {
+      getButtons?: () => Promise<ButtonMenuItemOptionsVerifiable[] | null>
+    } = {}
+  ) {
+    const button = ButtonElement(`btn-icon ${className}`, {icon: 'more', ariaLabel, noRipple: true});
+    createContextMenu({
+      listenTo: button,
+      listenForClick: true,
+      middleware: params.middlewareHelper.get(),
+      buttons: [],
+      position: (_, menu) => positionItemMenu(button, menu, direction),
+      filterButtons: async() => {
+        await cancelDrags();
+        const buttons = options.getButtons ? await options.getButtons() : [];
+        return buttons ? [...buttons, ...getMoveButtons(params.itemDiv, button)] : [];
+      },
+      onOpenAfter: options.onOpenAfter,
+      onClose: options.onClose
+    });
+    return button;
+  }
+
+  function appendPlaceholderMovesButton(params: SendFileParams) {
+    if(Modes.a11y) {
+      params.itemDiv.append(createItemMenuButton(params, 'popup-item-media-more popup-item-media-moves', 'AccDescr.MediaActions', 'top-end'));
+    }
+  }
+
+  // * an element brought into the media's view the least way, by their scroll alone: scrollIntoView would scroll the
+  // * media's own clipping box too, which a height still on its way can leave scrolled
+  function revealInScroll(element: HTMLElement) {
+    scrollableEl.scrollTop += getVerticalVisibilityAdjustment(element.getBoundingClientRect(), scrollableEl.getBoundingClientRect());
+  }
+
+  function getItemRun(item: HTMLElement) {
+    return item.matches(MEDIA_ITEM_SELECTOR) ?
+      Array.from(mediaContainer.querySelectorAll<HTMLElement>(MEDIA_ITEM_SELECTOR)) :
+      getSortableRun(item);
+  }
+
+  function getMoveButtons(item: HTMLElement, trigger: HTMLElement): ButtonMenuItemOptionsVerifiable[] {
+    if(!canReorder() || isSorting()) {
+      return [];
+    }
+
+    const items = getItemRun(item);
+    const from = items.indexOf(item);
+    const button = (text: LangPackKey, step: number): ButtonMenuItemOptionsVerifiable => ({
+      text,
+      onClick: () => {
+        const items = getItemRun(item);
+        const from = items.indexOf(item);
+        const to = from + step;
+        if(from !== -1 && to >= 0 && to < items.length && canReorder() && !isSorting()) {
+          moveItem(items, from, to, {reveal: trigger});
+          announceMove(item);
+        }
+      }
+    });
+
+    return [
+      from > 0 && button('Popup.Attach.MoveEarlier', -1),
+      from !== -1 && from < items.length - 1 && button('Popup.Attach.MoveLater', 1)
+    ].filter(Boolean);
+  }
+
   function attachFiles() {
+    if(context.destroyed) {
+      return;
+    }
+
     // addFiles() already trims later additions; the files the popup OPENED with
     // bypass it, and a drop of several while editing would otherwise render a
     // grid whose title counts one and whose send edits the message once per file
@@ -2414,8 +3238,15 @@ export default function showNewMediaPopup(
       return pendingEditResult;
     };
 
+    const kept = new Set<SendFileParams>();
     const promises = gifDocument ? [attachFile(gifDocument)] : files.map((file) => {
       const oldParams = oldSendFileDetails.find((o) => o.file === file);
+      if(oldParams && isDrawnAsIs(oldParams)) {
+        willAttach.sendFileDetails.push(oldParams);
+        kept.add(oldParams);
+        return;
+      }
+
       const editResult = oldParams?.editResult || getPendingEditResult(file);
 
       return attachFile(
@@ -2429,78 +3260,94 @@ export default function showNewMediaPopup(
     canShowActions = false;
     const priced = !!willAttach.stars;
 
+    const render = ++lastRender;
+    setMovesUnavailable(true);
+    cancelDrags();
     Promise.all(promises).then(() => {
-      // * the price taken off while the items were made, for an image found no photo's once drawn (attachNotPhoto):
-      // * the spoilers it put on the items before go with it, as when an unpayable file is added
-      const dropPrice = priced && !willAttach.stars && hasUnpayableMedia();
+      if(context.destroyed) {
+        return false;
+      }
 
-      mediaContainer.replaceChildren();
       // * destroy the old items only AFTER they've left the DOM — destroying at
       // * the start of the re-render blanks the still-visible media out for the
       // * whole rebuild (createVideo clears src on middleware destroy)
-      oldSendFileDetails.forEach((params) => {
-        params.middlewareHelper.destroy();
+      const destroyReplaced = () => oldSendFileDetails.forEach((params) => {
+        if(!kept.has(params)) {
+          params.middlewareHelper.destroy();
+          staleSpoilersObserver?.unobserve(params.itemDiv);
+        }
       });
-      currentFileSection = undefined;
-      const filesLength = gifDocument ? 1 : files.length;
-      starsState.set({attachedFiles: filesLength, isSplit: messagesCount() > 1});
 
-      if(!filesLength) {
-        return;
+      // * only the last render begun lays the items out, once all of its own are made: an earlier one would put a later
+      // * one's unfinished items in place (a focused stand-in taken away before its new button is there), and one done
+      // * after the last was laid out has nothing to lay out. What it took the place of goes as the last one is laid out:
+      // * till then it is what is shown
+      if(render !== lastRender) {
+        if(laidOutRender > render) destroyReplaced();
+        else replacedByEarlierRenders.push(destroyReplaced);
+        return false;
       }
 
-      setTitle();
+      laidOutRender = render;
 
-      iterate((sendFileDetails) => {
-        const shouldCompressItems = shouldCompress(sendFileDetails[0].file);
-        if(shouldCompressItems && sendFileDetails.length > 1) {
-          currentFileSection = undefined;
-          const albumContainer = document.createElement('div');
-          albumContainer.classList.add('popup-item-album', 'popup-item');
-          albumContainer.append(...sendFileDetails.map((s) => s.itemDiv));
+      const dropPrice = priced && !willAttach.stars && hasUnpayableMedia();
 
-          prepareAlbum({
-            container: albumContainer,
-            items: sendFileDetails.map((o) => ({w: o.width, h: o.height})),
-            maxWidth: MAX_WIDTH,
-            minWidth: 100,
-            spacing: 2
-          });
+      // * a menu of an item's closes before the item goes from under it, or it would stay where the item was: the focus
+      // * goes back to its button, kept with the item or handed on with its file. So does a hover's toolbar, as for a
+      // * reorder: its item can be moved, or made anew
+      if(mediaContainer.querySelector('.menu-open')) {
+        contextMenuController.close();
+      }
 
-          mediaContainer.append(albumContainer);
-        } else {
-          sendFileDetails.forEach((params) => {
-            appendMediaToContainer(params);
-          });
-        }
+      hideActiveActionsMenu();
 
-        if(!shouldCompressItems) {
+      const focused = layoutItemsKeepingFocus();
+      if(focused?.isConnected) {
+        if(mediaContainer.contains(focused)) revealInScroll(focused);
+      } else if(focused) {
+        const itemDiv = focused.closest<HTMLElement>('.popup-item');
+        refocusedFile = itemDiv && itemFiles.get(itemDiv);
+      }
+
+      destroyReplaced();
+      replacedByEarlierRenders.splice(0).forEach((destroy) => destroy());
+
+      willAttach.sendFileDetails.forEach((params) => {
+        if(!shouldCompress(params.file)) {
           return;
         }
 
-        sendFileDetails.forEach((params) => {
-          const oldParams = oldSendFileDetails.find((o) => o.file === params.file);
-          if((oldParams?.mediaSpoiler && !dropPrice) || willSendPaidMedia()) {
-            applyMediaSpoiler(params, true);
-          }
-        });
+        const spoiler = (spoileredFiles.has(params.file) && !dropPrice) || willSendPaidMedia();
+        if(spoiler && !params.mediaSpoiler) {
+          applyMediaSpoiler(params, true);
+        } else if(!spoiler && params.mediaSpoiler) {
+          removeMediaSpoiler(params);
+        } else if(!spoiler) {
+          dropSpoilerChoice(params);
+        }
       });
 
-      const topLevelItems = mediaContainer.children;
-      for(let i = 1; i < topLevelItems.length; ++i) {
-        const prev = topLevelItems[i - 1];
-        const curr = topLevelItems[i];
-        if(prev.classList.contains('popup-item') && curr.classList.contains('popup-item')) {
-          curr.classList.add('popup-item-stacked');
-        }
+      fitSeenMediaSpoilers();
+      return true;
+    }).then((laidOut) => {
+      if(!laidOut || context.destroyed) {
+        return;
       }
 
-      setUnlockPlaceholders();
-    }).then(() => {
       onRender();
       onScroll();
-      doubleRaf().then(() => afterRender());
+      afterTwoFrames().then(afterRender);
+    }).catch((err) => {
+      abandonUnopened();
+      throw err;
     });
+  }
+
+  /** A popup that cannot set itself up would stay unseen, holding the composer's draft and dictation: it is closed and the draft goes back. */
+  function abandonUnopened() {
+    if(!rendered && !context.destroyed) {
+      context.destroy();
+    }
   }
 
   const handle: NewMediaPopupHandle = {
@@ -2517,12 +3364,17 @@ export default function showNewMediaPopup(
     starsState = createStarsState();
 
     onCleanup(() => {
+      releaseDictation?.();
       listenerSetter.removeAll();
       actionsMenuListenerSetter.removeAll();
+      staleSpoilersObserver?.disconnect();
     });
 
     onMount(() => {
-      construct();
+      construct().catch((err) => {
+        abandonUnopened();
+        throw err;
+      });
     });
 
     return (
@@ -2537,13 +3389,17 @@ export default function showNewMediaPopup(
             ref={(element) => scrollableEl = element}
             contextRef={(ctx) => scrollableCtx = ctx}
             trackEnds
+            withBorders="manual"
             class="scrollable-y-bordered"
             classList={{
               'scrolled-start': scrollableCtx?.isScrolledToStart,
               'scrolled-end': scrollableCtx?.isScrolledToEnd && !captionScrolled()
             }}
           >
+            {/* what scrolls on past an edge goes under the background fading out, as under the forward picker's search */}
+            <Tabs.MenuGradient color="background" smaller className="popup-new-media-fade-top" />
             {mediaContainer}
+            <Tabs.MenuGradient color="background" smaller className="popup-new-media-fade-bottom" />
           </PopupElement.Scrollable>
         </PopupElement.Body>
       </>

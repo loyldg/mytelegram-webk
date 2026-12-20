@@ -1,6 +1,7 @@
 import SuperMessagePort from '@lib/superMessagePort';
 import indexOfAndSplice from '@helpers/array/indexOfAndSplice';
 import filterUnique from '@helpers/array/filterUnique';
+import pause from '@helpers/schedulers/pause';
 
 type TestMethods = {
   call: (payload: {
@@ -74,7 +75,6 @@ class TestMessagePort extends SuperMessagePort<TestMethods, TestMethods, true> {
   }
 }
 
-// * the two ends of a channel
 function createPorts() {
   const ports = [new StructuredClonePort(), new StructuredClonePort()] as const;
   ports[0].peer = ports[1];
@@ -131,7 +131,6 @@ describe('SuperMessagePort structured-clone failures', () => {
   });
 
   test('answers a result nested deeper than cloning goes with a clone error, not with nothing', async() => {
-    // the clone of such a payload runs out of stack: a RangeError, not a DataCloneError, left the caller waiting
     const {client, worker} = createPair();
     worker.addEventListener('call', () => {
       let deep: object = {};
@@ -179,8 +178,6 @@ describe('SuperMessagePort structured-clone failures', () => {
   });
 });
 
-// * the origin's locks as the browser keeps them: a lock goes to its requests in turn, and a page that goes drops what
-// * it asked for, held or not. Here a page's request for a name is the first one, the other side's the next
 function stubLocks() {
   type Request = {name: string, isHeldBack: boolean, grant: () => void, drop: () => void};
   const held = new Map<string, Request>();
@@ -220,7 +217,6 @@ function stubLocks() {
   });
 
   return {
-    // * the page's requests wait, as they do while the page's thread is busy
     holdPagesGrants: () => grantsPages = false,
     grantPage: (name: string) => {
       const request = pending.find((request) => request.name === name);
@@ -238,19 +234,20 @@ class TabMessagePort extends TestMessagePort {
   }
 }
 
-// * a page as it connects: its port is the other side's at once, and the page asks for its lock then
-function connectPage() {
+function connectPage(asWorker?: boolean) {
   const [pagePort, otherPort] = createPorts();
 
   const page = new TabMessagePort();
   const other = new TabMessagePort();
   other.connect(otherPort);
+  asWorker && vi.stubGlobal('window', undefined);
   page.attachPort(pagePort as any);
+  asWorker && vi.unstubAllGlobals();
 
-  return {page, other};
+  return {page, other, pagePort, otherPort};
 }
 
-describe('SuperMessagePort: a page that goes is detached', () => {
+function useFakeTimersAndStubs() {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -259,6 +256,10 @@ describe('SuperMessagePort: a page that goes is detached', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+}
+
+describe('SuperMessagePort: a page that goes is detached', () => {
+  useFakeTimersAndStubs();
 
   test('when it goes before its lock is granted', async() => {
     const locks = stubLocks();
@@ -278,7 +279,6 @@ describe('SuperMessagePort: a page that goes is detached', () => {
     const {other} = connectPage();
     locks.pageGone(locks.names()[0]);
 
-    // * a lock that has not shown among the origin's in 10 s is of a page gone, looked for once a second
     await vi.advanceTimersByTimeAsync(11_000);
     expect(other.sendPortsCount).toBe(0);
   });
@@ -316,6 +316,59 @@ describe('SuperMessagePort: a page that goes is detached', () => {
   });
 });
 
+describe('SuperMessagePort: a worker that holds a lock for a port', () => {
+  useFakeTimersAndStubs();
+
+  test('is known to the other side, which lets go of the port once the worker goes', async() => {
+    const {page: worker, other, pagePort: workerPort, otherPort} = connectPage(true);
+    const locks = stubLocks();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(locks.names(), 'none of its own accord').toHaveLength(0);
+    expect(other.isLockTold(otherPort as any)).toBe(false);
+
+    worker.holdLock(workerPort as any);
+    worker.holdLock(workerPort as any);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(locks.names(), 'one for the port').toHaveLength(1);
+    expect(other.isLockTold(otherPort as any)).toBe(true);
+    expect(other.sendPortsCount).toBe(1);
+
+    locks.pageGone(locks.names()[0]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(other.sendPortsCount).toBe(0);
+  });
+
+  test('lets go of it with the port, and the other side lets go of the port', async() => {
+    const {page: worker, other, pagePort: workerPort} = connectPage(true);
+    const locks = stubLocks();
+    worker.holdLock(workerPort as any);
+    await vi.advanceTimersByTimeAsync(0);
+
+    worker.detachPort(workerPort as any);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(locks.names()).toHaveLength(0);
+    expect(other.sendPortsCount).toBe(0);
+  });
+});
+
+describe('SuperMessagePort: a port one side closes', () => {
+  test('is let go of by the other side too, and what waits on it there fails', async() => {
+    const {client, worker, clientPort, workerPort} = createPair();
+    client.addEventListener('call', () => new Promise(() => {}));
+    let failedWith: string;
+    worker.invoke('call', {kind: 'value', value: 'never answered'}, undefined, workerPort as any)
+    .catch((error: ApiError) => failedWith = error.type);
+    await pause(0);
+
+    client.closePort(clientPort as any);
+    await pause(0);
+
+    expect(failedWith).toBe('PORT_DISCONNECTED');
+    expect(worker.awaitingCount).toBe(0);
+    expect((worker as TabMessagePort as any).sendPorts).toHaveLength(0);
+  });
+});
+
 describe('SuperMessagePort: what is asked of whoever is there', () => {
   test('is asked again of whoever is there once every port it went to has gone unanswered', async() => {
     const [toFirst, firstPort] = createPorts();
@@ -340,7 +393,6 @@ describe('SuperMessagePort: what is asked of whoever is there', () => {
     const answer = asking.invoke('call', {kind: 'value', value: 'asked'});
     await vi.waitFor(() => expect(askedFirst).toEqual(['asked']));
 
-    // * a port that came after it was asked, and the one it was asked of goes without answering
     asking.connect(toLater);
     asking.detachPort(toFirst as any);
 

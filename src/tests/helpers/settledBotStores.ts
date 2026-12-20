@@ -1,9 +1,8 @@
-/**
- * AppStoragesManager's answers for a bots' store that is the slot's user's (settleBotStore), for a test of a manager that
- * is not about whose it is
- */
+export const SETTLED_BOT_STORES_USER = 777 as PeerId;
+
 export const SETTLED_BOT_STORES = {
-  getBotStoresUser: (): PeerId => undefined,
+  getBotStoresUser: (): PeerId => SETTLED_BOT_STORES_USER,
   settleBotStore: async() => true,
+  whileBotStoreStays: <T>(task: () => Promise<T>) => task(),
   assertBotStoreSettled: async(): Promise<void> => {}
 };

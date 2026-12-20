@@ -41,6 +41,7 @@ import {useAppSettings} from '@stores/appSettings';
 import getDoNotTranslateLanguages, {addDoNotTranslateLanguage} from '@helpers/getDoNotTranslateLanguages';
 import detectLanguageForTranslation from '@helpers/detectLanguageForTranslation';
 import usePeerLanguage, {
+  getMessageLanguage,
   getMessageTranslationSourceToken,
   processMessageForTranslation,
   setPeerLanguageLoaded
@@ -65,7 +66,6 @@ function saveMessage(value: Message.message) {
   return value;
 }
 
-/** `count` messages of the peer from `firstMid` on, each as `make` shapes it, saved and counted in one after another */
 async function processMessages(
   peerId: PeerId,
   firstMid: number,
@@ -197,8 +197,29 @@ describe('peer message language accounting', () => {
     expect(mocks.detectLanguage).not.toHaveBeenCalled();
   });
 
-  // * one's own messages are translated as the others' are, yet a chat where they answer in French in one's own English
-  // * is a French chat to be offered translation, whoever writes more
+  test('a message given that the tab has no copy of yet is told by itself; a stale copy still wins', async() => {
+    const peerId = 711 as PeerId;
+    await processMessageForTranslation(peerId, 1, message(peerId, 1, 'fr post'));
+    expect(getMessageLanguage(peerId, 1)).toBe('fr');
+
+    saveMessage(message(peerId, 2, 'fr edited', 5));
+    await processMessageForTranslation(peerId, 2, message(peerId, 2, 'fr post'));
+    expect(getMessageLanguage(peerId, 2)).toBeUndefined();
+  });
+
+  test('a post told by itself is forgotten as its deletion is told to News, which alone had it, or found by it', async() => {
+    const peerId = 712 as PeerId;
+    await processMessageForTranslation(peerId, 1, message(peerId, 1, 'fr post'));
+    expect(getMessageLanguage(peerId, 1)).toBe('fr');
+
+    mocks.dispatch('news_posts_deleted', {peerId, mids: [1]});
+    expect(getMessageLanguage(peerId, 1)).toBeUndefined();
+
+    await processMessageForTranslation(peerId, 2, message(peerId, 2, 'fr post'));
+    mocks.dispatch('news_posts_reread', {peerId, posts: [], gone: [2]});
+    expect(getMessageLanguage(peerId, 2)).toBeUndefined();
+  });
+
   test('one\'s own messages do not tell the chat\'s language; a channel\'s posts, whoever wrote them, do', async() => {
     mocks.detectLanguage.mockImplementation(async(text) => text.startsWith('fr') ? 'fr' : 'en');
     const peerId = 711 as PeerId;
@@ -214,7 +235,6 @@ describe('peer message language accounting', () => {
     expect(accessor()).toBe('fr');
     dispose();
 
-    // * Saved Messages: one's notes are from oneself with nothing outgoing, what one saved from others is theirs
     const savedId = mocks.myId;
     setPeerLanguageLoaded(savedId);
     const saved = languageAccessor(savedId, true);
@@ -468,8 +488,6 @@ describe('peer message language accounting', () => {
   });
 });
 
-// * The browser's language is not to be translated only as part of the list the user sees and can change: an English
-// * browser with a Russian interface hid the translation of English channels for good, with no way to get it back
 describe('do not translate: the browser language', () => {
   const navigatorLanguage = vi.spyOn(navigator, 'language', 'get');
   const setDoNotTranslate = (languages: TranslatableLanguageISO[]) => {
@@ -514,7 +532,7 @@ describe('do not translate: the browser language', () => {
     mocks.detectLanguage.mockResolvedValue('en');
     await processMessages(peerId, 1, 8, (mid) => message(peerId, mid, `english ${mid}`));
 
-    expect(accessor()).toBeUndefined(); // * English is on the list by default
+    expect(accessor()).toBeUndefined();
 
     setDoNotTranslate(['ru']);
     expect(accessor()).toBe('en');

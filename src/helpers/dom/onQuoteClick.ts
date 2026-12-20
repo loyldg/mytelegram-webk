@@ -1,5 +1,6 @@
 import Scrollable from '@components/scrollable';
 import animateSomethingWithScroll from '@helpers/animateSomethingWithScroll';
+import applyWithoutTransition from '@helpers/dom/applyWithoutTransition';
 import cancelEvent from '@helpers/dom/cancelEvent';
 import cancelClickOrNextIfNotClick from '@helpers/dom/cancelClickOrNextIfNotClick';
 import findUpAnchorWithin from '@helpers/dom/findUpAnchorWithin';
@@ -7,10 +8,44 @@ import liteMode from '@helpers/liteMode';
 import pause from '@helpers/schedulers/pause';
 import ScrollSaver from '@helpers/scrollSaver';
 
-/** Whether the fold of a folded quote cuts the link: a line of it is not all on the screen, the rest of its address hidden. */
 function isCutByFold(anchor: Element, quoteDiv: HTMLElement) {
   const box = quoteDiv.getBoundingClientRect();
   return Array.from(anchor.getClientRects()).some((rect) => rect.top < box.top - 1 || rect.bottom > box.bottom + 1);
+}
+
+const FOLDED_QUOTE_SELECTOR = '.quote-like-collapsable.is-truncated:not(.is-expanded)';
+
+function* quotesAround(element: Element, selector: string) {
+  let quote = element.closest<HTMLElement>(selector);
+  for(; quote; quote = quote.parentElement?.closest<HTMLElement>(selector)) {
+    yield quote;
+  }
+}
+
+export function isCutByFoldedQuote(anchor: Element) {
+  for(const quote of quotesAround(anchor, FOLDED_QUOTE_SELECTOR)) {
+    if(isCutByFold(anchor, quote)) return true;
+  }
+
+  return false;
+}
+
+function setQuoteExpanded(quoteDiv: HTMLElement, expanded: boolean) {
+  quoteDiv.classList.toggle('is-expanded', expanded);
+  quoteDiv.classList.toggle('is-truncated', !expanded);
+  quoteDiv.querySelector(':scope > .quote-like-collapse')?.setAttribute('aria-expanded', '' + expanded);
+}
+
+/**
+ * Anchor navigation measures immediately, so unfold synchronously. CSS can already clip a quote before its first
+ * `is-truncated` measurement.
+ */
+export function expandFoldedQuotesAround(element: Element) {
+  const folded = [...quotesAround(element, '.quote-like-collapsable:not(.is-expanded)')]
+  .filter((quote) => quote.classList.contains('is-truncated') || quote.scrollHeight - quote.clientHeight > 1);
+  if(folded.length) {
+    applyWithoutTransition(folded, () => folded.forEach((quote) => setQuoteExpanded(quote, true)));
+  }
 }
 
 export default function onQuoteClick(
@@ -69,9 +104,7 @@ export default function onQuoteClick(
       animateSomethingWithScroll(animationPromise, scrollable, scrollSaver);
     }
 
-    quoteDiv.classList.toggle('is-expanded');
-    quoteDiv.classList.toggle('is-truncated', isExpanded);
-    quoteDiv.querySelector(':scope > .quote-like-collapse')?.setAttribute('aria-expanded', '' + !isExpanded);
+    setQuoteExpanded(quoteDiv, !isExpanded);
     return true;
   }
 

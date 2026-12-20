@@ -1,11 +1,3 @@
-// Turning the passcode on moves the accounts out of localStorage into the encrypted store, in the worker
-// (`encryptEncryptable`). Stopped half way - the tab closed, the worker failed - it left them in localStorage in the
-// clear, auth keys and all, where nothing read them with the passcode on: before the encrypted store was written, the
-// accounts were gone from the client as well (it reads the encrypted store), while their keys stayed on the disk in
-// the clear. The first open of the store with the passcode on finishes the job.
-//
-// Everything here is fake: the keys xor the payload, the account data are made-up strings.
-
 import type {LocalStorage} from '@lib/localStorage';
 import {decryptForTest, encryptForTest, fakeEncryptionKey, setUpFakeIndexedDB, startWithPasscode} from '@/tests/helpers/fakeLocalEncryption';
 import withTimeout from '@helpers/schedulers/withTimeout';
@@ -13,13 +5,11 @@ import deferred from '@/tests/helpers/deferred';
 
 const tab = vi.hoisted(() => ({
   storage: undefined as LocalStorage<any>,
-  // * what another client (Web A) does to localStorage while the worker is busy, before the worker's next write there
   beforeNextWrite: undefined as () => void
 }));
 
 vi.mock('@helpers/context', async(importOriginal) => ({...(await importOriginal<object>()), IS_WORKER: true}));
 
-// * the worker reads and writes localStorage through a tab
 vi.mock('@lib/mainWorker/mainMessagePort', () => ({
   default: {
     getInstance: () => ({
@@ -45,12 +35,10 @@ const ACCOUNT = {userId: '1', dcId: 2, dc2_auth_key: 'fake-key-of-account-1'};
 const USER_AUTH = {id: 1, dcID: 2};
 const WEB_A_ACCOUNT = {userId: '7', dcId: 4, dc4_auth_key: 'fake-key-of-web-a'};
 
-// * what the tab's localStorage keeps
 const plainValues = () => Object.fromEntries(Object.entries(localStorage).map(([key, value]) => [key, JSON.parse(value)]));
 
 beforeAll(setUpFakeIndexedDB);
 
-// * a page started anew, with the passcode on and entered: what the disk keeps stays
 async function start(stored: {plain?: Record<string, any>, encrypted?: Uint8Array}) {
   const {LocalStorageController, LocalStorage, encryptedStore: encrypted} = await startWithPasscode(stored.plain, KEY);
   tab.storage = new LocalStorage();
@@ -60,7 +48,6 @@ async function start(stored: {plain?: Record<string, any>, encrypted?: Uint8Arra
 
   return {
     storage: new LocalStorageController<any>(['account1', 'account2', 'user_auth']),
-    // * the one the accounts are kept in, as the app makes it
     sessionStorage: (await import('@lib/sessionStorage')).default,
     readEncrypted: async(key = KEY) => {
       const bytes = await encrypted.get('data') as Uint8Array;
@@ -122,12 +109,46 @@ describe('the first open of the encrypted localStorage with the passcode on', ()
   });
 });
 
-// * every read and write of the worker's localStorage waits while the passcode is turned on, off or changed: one that
-// * failed half way must still let them go, or the worker is without its auth keys until the page reloads
+describe('turning the passcode on', () => {
+  const BOB = {userId: '2', dcId: 4, dc4_auth_key: 'fake-key-of-account-2'};
+
+  test.each([
+    ['Web A', () => localStorage.setItem('account2', JSON.stringify(WEB_A_ACCOUNT))],
+    ['another worker of the site', async() => {
+      const {LocalStorage} = await import('@lib/localStorage');
+      new LocalStorage<any>().set({account2: WEB_A_ACCOUNT});
+    }]
+  ])('takes a slot as %s has filled it since the worker last wrote it', async(_, fill) => {
+    const {storage, readEncrypted} = await start({plain: {account1: ACCOUNT}});
+    tab.storage.set({account2: BOB});
+    await fill();
+
+    await storage.encryptEncryptable();
+    expect(await readEncrypted()).toEqual({account1: ACCOUNT, account2: WEB_A_ACCOUNT});
+    expect(plainValues()).toEqual({});
+  });
+
+  test('keeps no auth key in the clear that Web A writes anew with the same account as it moves the slots', async() => {
+    const {sessionStorage, readEncrypted} = await start({plain: {account1: ACCOUNT}});
+    tab.beforeNextWrite = () => localStorage.setItem('account1', JSON.stringify({...ACCOUNT, firstName: 'Anna'}));
+
+    await sessionStorage.encryptEncryptable();
+    expect(await readEncrypted()).toEqual({account1: ACCOUNT});
+    expect(plainValues()).toEqual({});
+  });
+
+  test('leaves in the clear what Web A signs in to as it moves the slots', async() => {
+    const {storage, readEncrypted} = await start({plain: {account1: ACCOUNT, account2: BOB}});
+    tab.beforeNextWrite = () => localStorage.setItem('account2', JSON.stringify(WEB_A_ACCOUNT));
+
+    await storage.encryptEncryptable();
+    expect(await readEncrypted()).toEqual({account1: ACCOUNT, account2: BOB});
+    expect(plainValues()).toEqual({account2: WEB_A_ACCOUNT});
+  });
+});
+
 describe('the worker\'s localStorage after turning the passcode on or changing it failed half way', () => {
-  // * what a read gives, or 'waits' when it does not come within a moment
   const readSoon = (promise: Promise<unknown>) => withTimeout(promise, 200, 'waits' as const);
-  // * with the passcode turned on: the account encrypted
   const startEncrypted = async() => {
     const started = await start({plain: {account1: ACCOUNT}});
     await started.storage.encryptEncryptable();
@@ -144,8 +165,6 @@ describe('the worker\'s localStorage after turning the passcode on or changing i
     expect(await readSoon(storage.get('account1'))).toEqual(ACCOUNT);
   });
 
-  // * a passcode change that fails while the passcode is being turned off (in another tab): reads still wait until the
-  // * accounts are back in the clear
   test('is read once the passcode is off, though a change failed meanwhile', async() => {
     const {storage} = await startEncrypted();
     const [{default: EncryptedStorageLayer}, {default: DeferredIsUsingPasscode}] = await Promise.all([
@@ -155,7 +174,6 @@ describe('the worker\'s localStorage after turning the passcode on or changing i
 
     const changeFails = deferred();
     vi.spyOn(EncryptedStorageLayer.prototype, 'reEncrypt').mockReturnValueOnce(changeFails.promise);
-    // * the turn-off still reads what to copy back
     const readKept = deferred();
     const getAllEntries = EncryptedStorageLayer.prototype.getAllEntries;
     vi.spyOn(EncryptedStorageLayer.prototype, 'getAllEntries').mockImplementationOnce(async function(this: any) {
@@ -186,8 +204,6 @@ describe('the worker\'s localStorage after turning the passcode on or changing i
   });
 });
 
-// * a worker the passcode was not announced to (a tab of another URL, a browser without SharedWorker) went on writing the
-// * account it had read, keys and all, with what changed since: its start, a new name, a temporary key
 describe('an account written in the clear after it was encrypted', () => {
   const STALE_COPY = {...ACCOUNT, date: 1700000500, firstName: 'Anna', temp_auth_keys: {'2': {id: 'fake-temp-key'}}};
 
@@ -210,5 +226,64 @@ describe('an account written in the clear after it was encrypted', () => {
 
     await sessionStorage.get('account1');
     expect(plainValues()).toEqual(staysInTheClear);
+  });
+});
+
+describe('a write with the passcode on', () => {
+  test('of an account\'s slot is on the disk once the storage says it is saved', async() => {
+    const {sessionStorage, readEncrypted} = await start({});
+    await sessionStorage.set({account1: ACCOUNT as any});
+
+    await sessionStorage.whenSaved?.();
+    expect(await readEncrypted()).toEqual({account1: ACCOUNT});
+  });
+
+  test('of what is kept of a slot is on the disk once its store says it is saved', async() => {
+    await start({});
+    const [{default: AppStorage}, {default: IDBStorage}, {getDatabaseState}] = await Promise.all([
+      import('@lib/storage'),
+      import('@lib/files/idb'),
+      import('@config/databases/state')
+    ]);
+    const storage = new AppStorage(getDatabaseState(2), 'session');
+    storage.set({kept: ACCOUNT});
+
+    await storage.whenSaved();
+    const bytes = await new IDBStorage(getDatabaseState(2), 'session__encrypted').get('data') as Uint8Array;
+    expect(bytes && decryptForTest(bytes, KEY)).toMatchObject({kept: ACCOUNT});
+  });
+
+  test('is waited for as it is written, not till the store stops being written to', async() => {
+    await start({});
+    const [{default: EncryptedStorageLayer}, {getDatabaseState}, {default: IDBStorage}] = await Promise.all([
+      import('@lib/encryptedStorageLayer'),
+      import('@config/databases/state'),
+      import('@lib/files/idb')
+    ]);
+    const store = EncryptedStorageLayer.getInstance(getDatabaseState(2), 'session__encrypted');
+    const write = IDBStorage.prototype.save;
+    vi.spyOn(IDBStorage.prototype, 'save').mockImplementation(async function(this: any, ...args: any[]) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return write.apply(this, args as Parameters<typeof write>);
+    });
+    await store.ensureLoaded();
+    await store.save('kept', ACCOUNT);
+    const saved = store.whenSaved();
+
+    let writes = 0, writing = true;
+    (async() => {
+      while(writing && writes < 3000) {
+        await store.save(`state${++writes}`, writes);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    })();
+
+    const answered = await Promise.race([
+      saved.then(() => 'saved'),
+      new Promise((resolve) => setTimeout(resolve, 500, 'still written to'))
+    ]);
+    writing = false;
+    vi.restoreAllMocks();
+    expect(answered).toBe('saved');
   });
 });
